@@ -329,6 +329,75 @@ test('npm audit reports EVERY vuln (no dedupe collapse), high blocks CI', () => 
   assert.deepStrictEqual(out.blocked, ['high'], 'high-severity npm vuln must block CI');
 });
 
+// ---------- ignoreVulns: suppress an advisory and its transitive chain ----------
+// Mirrors the real-world case: one root advisory (braces) propagating up
+// micromatch -> fast-glob -> eslint-config-next as string via-references.
+const FAKE_NPM_AUDIT_CHAIN = JSON.stringify({
+  metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 6, critical: 0, total: 6 } },
+  vulnerabilities: {
+    braces: { name: 'braces', severity: 'high', isDirect: false, range: '*', fixAvailable: false, title: null, via: [
+      { title: 'braces: stack-exhaustion DoS through deeply nested patterns', severity: 'high', url: 'https://github.com/advisories/GHSA-vfj7-8cjw-test' }
+    ] },
+    micromatch: { name: 'micromatch', severity: 'high', isDirect: false, range: '>=0.2.0', fixAvailable: false, title: null, via: ['braces'] },
+    'fast-glob': { name: 'fast-glob', severity: 'high', isDirect: false, range: '*', fixAvailable: false, title: null, via: ['micromatch'] },
+    'eslint-config-next': { name: 'eslint-config-next', severity: 'high', isDirect: true, range: '>=14.3.0-canary.0', fixAvailable: false, title: null, via: ['fast-glob'] },
+    // mixed via: one ignored advisory + one real one -> must stay visible
+    'pkg-mixed': { name: 'pkg-mixed', severity: 'high', isDirect: false, range: '*', fixAvailable: false, title: null, via: [
+      { title: 'ignored advisory', severity: 'high', url: 'https://github.com/advisories/GHSA-vfj7-8cjw-test' },
+      { title: 'real advisory stays', severity: 'high', url: 'https://github.com/advisories/GHSA-real-0000-test' }
+    ] },
+    // unrelated advisory not in ignoreVulns -> must stay visible
+    qs: { name: 'qs', severity: 'high', isDirect: false, range: '2.2.5 - 6.15.3', fixAvailable: true, title: null, via: [
+      { title: 'qs: Denial of Service via Attacker Controlled isBuffer', severity: 'high', url: 'https://github.com/advisories/GHSA-qs-0000-test' }
+    ] }
+  }
+}, null, 2);
+
+test('ignoreVulns suppresses the listed advisory and its transitive chain, mixed via stays', () => {
+  const dir = path.join(tmp, 'npm-ignore-vulns');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  fs.writeFileSync(path.join(dir, 'secflow.yml'), [
+    'engines:',
+    '  gitleaks: false',
+    '  trivy: false',
+    '  npmAudit: true',
+    '  regex: false',
+    'failOn: critical, high',
+    'ignoreVulns: GHSA-vfj7-8cjw-test',
+    '',
+  ].join('\n'));
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  shim(binDir, 'npm', `#!/bin/sh\necho '${FAKE_NPM_AUDIT_CHAIN.replace(/'/g, "'\\''")}'\nexit 1\n`);
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+  const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy', '--json'], { encoding: 'utf8', env });
+  const out = JSON.parse(r.stdout);
+  const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+  const matches = npmFindings.map(f => f.match).sort();
+  // braces chain (braces, micromatch, fast-glob, eslint-config-next) suppressed;
+  // pkg-mixed (partial ignore) and qs (unlisted) must survive
+  assert.strictEqual(npmFindings.length, 2, `expected 2 npm-audit findings, got ${npmFindings.length}: ${JSON.stringify(matches)}`);
+  assert.ok(matches.some(m => m.startsWith('pkg-mixed')), 'mixed-via entry must stay visible');
+  assert.ok(matches.some(m => m.startsWith('qs@')), 'unlisted advisory must stay visible');
+  assert.deepStrictEqual(out.blocked, ['high'], 'surviving highs must still block CI');
+});
+
+test('ignoreVulns unknown advisory suppresses nothing', () => {
+  const dir = path.join(tmp, 'npm-ignore-unknown');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  fs.writeFileSync(path.join(dir, 'secflow.yml'), 'engines:\n  gitleaks: false\n  trivy: false\n  npmAudit: true\n  regex: false\nignoreVulns: GHSA-nope-0000-none\n');
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  shim(binDir, 'npm', `#!/bin/sh\necho '${FAKE_NPM_AUDIT_CHAIN.replace(/'/g, "'\\''")}'\nexit 1\n`);
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+  const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy', '--json'], { encoding: 'utf8', env });
+  const out = JSON.parse(r.stdout);
+  const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+  assert.strictEqual(npmFindings.length, 6, `expected all 6 findings without matching ignore, got ${npmFindings.length}`);
+});
+
 // ---------- verify: re-attack comparison ----------
 test('verify: no prior report exits 2', () => {
   const p6 = path.join(tmp, 'verify-noreport');

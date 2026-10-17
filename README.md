@@ -166,6 +166,7 @@ engines:
   regex: true
 failOn: critical, high            # severities that make CI exit 1
 excludePaths: node_modules, .git, dist, build, .next, vendor, package-lock.json
+ignoreVulns: GHSA-xxxx-xxxx-xxxx  # advisories you accept; suppresses their transitive chain too
 customRegex:
   my-internal-token: { pattern: 'MYCOMPANY_[A-Za-z0-9]{32,}', severity: critical }
 ```
@@ -173,6 +174,7 @@ customRegex:
 Notes:
 
 - `excludePaths` entries are slash-tolerant (`tests/` matches dir `tests`) and always implicitly include `.git`, `node_modules`, `.secflow`.
+- `ignoreVulns` takes advisory IDs (GHSA-… or npm: URLs work too — the ID is taken from the advisory URL). A listed advisory is suppressed **and so is every package that only inherits it transitively** (e.g. listing the `braces` advisory silences `micromatch`, `fast-glob`, `eslint-config-next`…). A package with mixed sources (one ignored advisory + one real one) stays visible.
 - `--fail-on critical` on the CLI overrides `failOn:` from the file.
 - Matches are always redacted: regex-engine matches show the first 8 characters; gitleaks matches are fully replaced with `REDACTED` by the engine itself before secflow ever sees them.
 
@@ -182,7 +184,7 @@ Read [`llms.txt`](llms.txt) (short) or [`llms-full.txt`](llms-full.txt) for the 
 
 - **Single-file CLI, zero npm deps** — everything lives in [`bin/secflow.js`](bin/secflow.js), Node 18+ stdlib only.
 - **Test fixtures use deliberately-invalid `REPLACEME` tokens** so GitHub push protection passes. Never commit real-looking fake secrets.
-- After changes: `npm test` must pass **25/25**, and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
+- After changes: `npm test` must pass **28/28**, and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
 - The report format is the contract for the AI fix layer — don't change fields without updating consumers.
 - `secflow verify` re-runs the scan pipeline and compares against the previous report — use it to confirm fixes landed and catch regressions.
 - `secflow baseline` snapshots accepted findings into `.secflow/baseline.json`; `secflow scan --baseline` subtracts them from results.

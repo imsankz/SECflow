@@ -30,6 +30,7 @@ const DEFAULT_CONFIG = {
   engines: { gitleaks: true, trivy: false, npmAudit: true, regex: true },
   failOn: ['critical', 'high'], // CI blocks on these
   excludePaths: ['node_modules', '.git', 'dist', 'build', '.next', 'vendor', 'package-lock.json'],
+  ignoreVulns: [], // advisory IDs (GHSA-…/CVE-…) accepted and excluded from npm-audit findings
   customRegex: {
     'stripe-live-secret': { pattern: 'sk_live_[A-Za-z0-9_]{24,}', severity: 'critical' },
     'stripe-test-secret': { pattern: 'sk_test_[A-Za-z0-9_]{24,}', severity: 'high' },
@@ -76,6 +77,7 @@ function loadConfig(dir) {
         if (k in cfg.engines) cfg.engines[k] = v === 'true';
         else if (k === 'failOn') cfg.failOn = v.split(',').map(s => s.trim()).filter(Boolean);
         else if (k === 'excludePaths') cfg.excludePaths = v.split(',').map(s => s.trim()).filter(Boolean);
+        else if (k === 'ignoreVulns') cfg.ignoreVulns = v.split(',').map(s => s.trim()).filter(Boolean);
         else if (v.startsWith('{') && v.includes('pattern')) {
           // customRegex entry — name: { pattern: '...', severity: critical }
           const pm = v.match(/pattern:\s*'([^']*)'/);
@@ -151,7 +153,37 @@ async function scanNpmAudit(dir, cfg, findings) {
   let data;
   try { data = JSON.parse(r.stdout); } catch { log('warn: npm audit output unparseable'); return; }
   const vulns = data.vulnerabilities || {};
+  // ignoreVulns: advisory IDs accepted by the repo owner. An entry is
+  // suppressed when EVERY advisory feeding it is suppressed — directly
+  // listed IDs, or a via-reference to an already-suppressed package
+  // (transitive chains like eslint-config-next -> fast-glob -> micromatch
+  // -> braces collapse when only the root advisory is listed). Mixed via
+  // arrays keep the entry visible.
+  const ignoredIds = new Set(cfg.ignoreVulns || []);
+  const dropped = new Set();
+  if (ignoredIds.size > 0) {
+    const isIgnored = (v) => {
+      const via = Array.isArray(v.via) ? v.via : [];
+      const advisories = via.filter(x => x && typeof x === 'object');
+      const refs = via.filter(x => typeof x === 'string');
+      if (!advisories.length && !refs.length) return false;
+      const advisoriesOk = advisories.every(x => {
+        const id = String(x.url || '').split('/').pop();
+        return id && ignoredIds.has(id);
+      });
+      return advisoriesOk && refs.every(r => dropped.has(r));
+    };
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [pkg, v] of Object.entries(vulns)) {
+        if (!dropped.has(pkg) && isIgnored(v)) { dropped.add(pkg); changed = true; }
+      }
+    }
+    if (dropped.size > 0) log(`npm audit: ignored ${dropped.size} vuln(s) via ignoreVulns (${[...ignoredIds].join(', ')})`);
+  }
   for (const [pkg, v] of Object.entries(vulns)) {
+    if (dropped.has(pkg)) continue;
     const sev = v.severity === 'critical' ? 'critical' : v.severity === 'high' ? 'high' : 'warning';
     // npm audit v7+ leaves top-level `title` undefined; real advisory titles
     // live in `via[]`. Fall back to the package name so every vuln gets a
@@ -435,6 +467,8 @@ engines:
   regex: true
 failOn: critical, high
 excludePaths: node_modules, .git, dist, build, .next, vendor, package-lock.json
+# Advisory IDs to accept (suppresses the advisory and its transitive chain)
+# ignoreVulns: GHSA-xxxx-xxxx-xxxx
 `);
   console.log(`wrote ${p}`);
 }

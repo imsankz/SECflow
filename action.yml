@@ -49,3 +49,6 @@ runs:
         name: secflow-report
         path: ${{ inputs.path }}/.secflow/
         if-no-files-found: ignore
+        # .secflow is a dot-directory; upload-artifact v4 skips hidden
+        # paths by default, which dropped the report entirely.
+        include-hidden-files: true

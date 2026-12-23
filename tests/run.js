@@ -127,7 +127,9 @@ if (hasGitleaks) {
 
 // ---------- ci mode ----------
 test('ci mode blocks on critical', () => {
-  const r = run(['ci', '--path', proj, '--skip', 'trivy,npm,regex']);
+  // keep the built-in regex engine on: gitleaks may not be installed (CI
+  // runners), which would leave the pipeline with nothing to find
+  const r = run(['ci', '--path', proj, '--skip', 'trivy,npm']);
   assert.strictEqual(r.status, 1);
 });
 

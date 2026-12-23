@@ -1,7 +1,7 @@
 {
   "name": "secflow",
-  "version": "0.4.2",
-  "description": "SECflow \u2014 zero-cost security scanning for AI-driven repos: secrets (gitleaks), dependency vulns (trivy / npm audit), custom regex rules, AI-ready fix reports, re-attack verification, and baseline snapshots.",
+  "version": "0.5.0",
+  "description": "SECflow \u2014 zero-cost security scanning for AI-driven repos: secrets (gitleaks), dependency vulns (trivy / npm audit / advisory engine: GitHub repo advisories + OSV), custom regex rules, AI-ready fix reports, re-attack verification, and baseline snapshots.",
   "license": "MIT",
   "author": "Sankalp Singh",
   "bin": {
@@ -40,7 +40,10 @@
     "pre-commit",
     "ai",
     "cli",
-    "npm-audit"
+    "npm-audit",
+    "security-advisories",
+    "ghsa",
+    "osv"
   ],
   "repository": {
     "type": "git",

@@ -19,6 +19,7 @@ npm package: [`secflow`](https://www.npmjs.com/package/secflow) · single-file C
 | [gitleaks](https://github.com/gitleaks/gitleaks) | committed secrets (800+ rule types) | recommended |
 | [trivy](https://github.com/aquasecurity/trivy) | dependency & container CVEs, extra secrets | optional |
 | `npm audit` | npm dependency vulnerabilities | auto (skipped without `package.json`) |
+| advisory engine | fresh advisories `npm audit` misses: GitHub repo security advisories (direct deps) + OSV (all locked packages) | auto (skipped without `package.json`; network, `GITHUB_TOKEN` recommended) |
 | custom regex | Stripe, GitHub, OpenAI, AWS, Google, Slack, JWT, private keys, Supabase + your own rules | built in |
 
 **Output:** unified `.secflow/report.md` + `.secflow/report.json` — severity-tagged, `file:line` locations, redacted matches, **AI-ready fix briefs** you paste straight into Claude Code, Codex, Cursor, or Hermes.
@@ -95,7 +96,7 @@ secflow scan        # first run writes .secflow/report.md
 ```bash
 secflow scan                  # scan current dir → .secflow/report.md + report.json
 secflow scan --json           # machine-readable summary on stdout
-secflow scan --skip trivy     # skip engines you don't have (gitleaks,trivy,npm,regex)
+secflow scan --skip trivy     # skip engines you don't have (gitleaks,trivy,npm,advisory,regex)
 secflow scan --fail-on high   # override which severities exit non-zero
 secflow scan --baseline       # subtract accepted findings (from `secflow baseline`)
 secflow report                # print the AI-ready brief from the last scan
@@ -147,10 +148,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Full SECflow report → uploads .secflow/ artifact, fails on critical/high
-      - uses: imsankz/secflow@v0.4.1   # pin to the latest release tag; see Releases
+      - uses: imsankz/secflow@v0.5.0   # pin to the latest release tag; see Releases
         with:
           fail-on: critical,high   # or: skip: trivy · path: packages/api
+          github-token: ${{ github.token }}   # advisory engine (defaults to the workflow token)
 ```
+
+The advisory engine uses `github-token` (`GITHUB_TOKEN`) for higher GitHub API rate limits and to read security advisories of private-repo dependencies. It is optional locally and defaults to the workflow token in the Action.
 
 A ready-to-copy version lives at [`examples/security.yml`](examples/security.yml). The composite action definition is [`action.yml`](action.yml).
 
@@ -163,6 +167,7 @@ engines:
   gitleaks: true       # requires gitleaks binary; silently skipped if missing
   trivy: false         # enable once trivy is installed
   npmAudit: true       # skipped automatically when there's no package.json
+  advisory: true       # GitHub repo advisories + OSV; needs network (SECFLOW_NO_NETWORK=1 disables)
   regex: true
 failOn: critical, high            # severities that make CI exit 1
 excludePaths: node_modules, .git, dist, build, .next, vendor, package-lock.json
@@ -174,8 +179,9 @@ customRegex:
 Notes:
 
 - `excludePaths` entries are slash-tolerant (`tests/` matches dir `tests`) and always implicitly include `.git`, `node_modules`, `.secflow`.
-- `ignoreVulns` takes advisory IDs (GHSA-… or npm: URLs work too — the ID is taken from the advisory URL). A listed advisory is suppressed **and so is every package that only inherits it transitively** (e.g. listing the `braces` advisory silences `micromatch`, `fast-glob`, `eslint-config-next`…). A package with mixed sources (one ignored advisory + one real one) stays visible.
+- `ignoreVulns` takes advisory IDs (GHSA-… or npm: URLs work too — the ID is taken from the advisory URL). A listed advisory is suppressed **and so is every package that only inherits it transitively** (e.g. listing the `braces` advisory silences `micromatch`, `fast-glob`, `eslint-config-next`…). A package with mixed sources (one ignored advisory + one real one) stays visible. The advisory engine honours the same list (matching the GHSA id, its CVE id or any alias).
 - `--fail-on critical` on the CLI overrides `failOn:` from the file.
+- `advisory` is a separate engine from `npmAudit`: `--skip npm` leaves it running, `--skip advisory` disables it. It queries the GitHub API (`GET /repos/<owner>/<repo>/security-advisories`) for every direct dependency's repository and OSV (`POST /v1/querybatch`) for every locked package, so it reports advisories the moment they are published even when `npm audit` and OSV still lag. Set `GITHUB_TOKEN` (or `GH_TOKEN`) for higher rate limits; `GITHUB_TOKEN` is sent as a Bearer token and is never logged. Set `SECFLOW_NO_NETWORK=1` to turn all of its network calls off (tests and air-gapped runs). Overridable endpoints for proxying/tests: `SECFLOW_GITHUB_API`, `SECFLOW_OSV_API`, `SECFLOW_NPM_REGISTRY`.
 - Matches are always redacted: regex-engine matches show the first 8 characters; gitleaks matches are fully replaced with `REDACTED` by the engine itself before secflow ever sees them.
 
 ## For AI coding agents working in this repo
@@ -184,7 +190,7 @@ Read [`llms.txt`](llms.txt) (short) or [`llms-full.txt`](llms-full.txt) for the 
 
 - **Single-file CLI, zero npm deps** — everything lives in [`bin/secflow.js`](bin/secflow.js), Node 18+ stdlib only.
 - **Test fixtures use deliberately-invalid `REPLACEME` tokens** so GitHub push protection passes. Never commit real-looking fake secrets.
-- After changes: `npm test` must pass **28/28**, and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
+- After changes: `npm test` must pass **42/42**, and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
 - The report format is the contract for the AI fix layer — don't change fields without updating consumers.
 - `secflow verify` re-runs the scan pipeline and compares against the previous report — use it to confirm fixes landed and catch regressions.
 - `secflow baseline` snapshots accepted findings into `.secflow/baseline.json`; `secflow scan --baseline` subtracts them from results.

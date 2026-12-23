@@ -332,6 +332,7 @@ test('npm audit reports EVERY vuln (no dedupe collapse), high blocks CI', () => 
   const dir = path.join(tmp, 'npm-multi-vuln');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  writeJson(path.join(dir, 'package-lock.json'), { name: 'demo', lockfileVersion: 3, packages: { '': { name: 'demo', version: '1.0.0' } } });
   const binDir = path.join(dir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   shim(binDir, 'npm', `#!/bin/sh\ncat >&2 <<'EOF'\n[secflow] fake npm\nEOF\necho '${FAKE_NPM_AUDIT_MULTI.replace(/'/g, "'\\''")}'\nexit 1\n`);
@@ -377,6 +378,7 @@ test('ignoreVulns suppresses the listed advisory and its transitive chain, mixed
   const dir = path.join(tmp, 'npm-ignore-vulns');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  writeJson(path.join(dir, 'package-lock.json'), { name: 'demo', lockfileVersion: 3, packages: { '': { name: 'demo', version: '1.0.0' } } });
   fs.writeFileSync(path.join(dir, 'secflow.yml'), [
     'engines:',
     '  gitleaks: false',
@@ -407,6 +409,7 @@ test('ignoreVulns unknown advisory suppresses nothing', () => {
   const dir = path.join(tmp, 'npm-ignore-unknown');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  writeJson(path.join(dir, 'package-lock.json'), { name: 'demo', lockfileVersion: 3, packages: { '': { name: 'demo', version: '1.0.0' } } });
   fs.writeFileSync(path.join(dir, 'secflow.yml'), 'engines:\n  gitleaks: false\n  trivy: false\n  npmAudit: true\n  regex: false\nignoreVulns: GHSA-nope-0000-none\n');
   const binDir = path.join(dir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
@@ -1647,6 +1650,407 @@ test('advisory: OSV batch is chunked at 1000 queries', () => {
     const batches = mock.log().split('\n').filter(x => x.startsWith('POST /v1/querybatch'));
     assert.strictEqual(batches.length, 2, `expected 2 chunks for 1005 packages, got ${batches.length}:\n${mock.log()}`);
   } finally { mock.stop(); }
+});
+
+// ==========================================================================
+// pnpm-lock.yaml support (v0.5.2) — advisory targets, OSV, npm-audit skip
+// ==========================================================================
+
+// Real-shaped slice of eriingermany's pnpm-lock.yaml (pnpm 10.33.2,
+// lockfileVersion 9.0): root importer nested specifier/version lines, a
+// `link:` workspace dep, quoted scoped packages + snapshots with peer suffixes.
+const PNPM_V9_LOCK = `lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  postcss: 8.5.15
+  '@imsankz/seoflow': link:../seoflow
+
+importers:
+
+  .:
+    dependencies:
+      next:
+        specifier: 16.2.6
+        version: 16.2.6(@babel/core@7.29.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@scope/direct':
+        specifier: ^2.0.0
+        version: 2.0.1
+      inline-map: {specifier: ^1.0.0, version: 1.4.0(peer@1.0.0)}
+      inline-scalar: 2.0.0(peer@1.0.0)
+      linked-pkg:
+        specifier: link:../linked-pkg
+        version: link:../linked-pkg
+    devDependencies:
+      vite:
+        specifier: 7.3.2
+        version: 7.3.2(@types/node@20.19.33)
+      '@imsankz/seoflow':
+        specifier: link:../seoflow
+        version: link:../seoflow
+    optionalDependencies:
+      opt-pkg:
+        specifier: ^3.0.0
+        version: 3.1.0
+
+packages:
+
+  next@16.2.6:
+    resolution: {integrity: sha512-next}
+
+  '@scope/direct@2.0.1':
+    resolution: {integrity: sha512-direct}
+
+  '@scope/pkg@1.2.3':
+    resolution: {integrity: sha512-scoped}
+
+  dup@1.0.0:
+    resolution: {integrity: sha512-dup1}
+
+  dup@2.0.0:
+    resolution: {integrity: sha512-dup2}
+
+  vite@7.3.2:
+    resolution: {integrity: sha512-vite}
+
+  not-semver@latest:
+    resolution: {integrity: sha512-bad}
+
+snapshots:
+
+  next@16.2.6(@babel/core@7.29.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4):
+    dependencies:
+      caniuse-lite: 1.0.30001700
+
+  '@scope/pkg@1.2.3(peer@1.0.0)':
+    dependencies:
+      peer: 1.0.0
+
+  dup@1.0.0(peer@1.0.0):
+    dependencies:
+      peer: 1.0.0
+
+  dup@2.0.0: {}
+`;
+
+// Legacy lockfile v6 shape: root deps at top level + path-like package keys.
+const PNPM_V6_LOCK = `lockfileVersion: '6.0'
+
+dependencies:
+  next:
+    specifier: 13.4.0
+    version: 13.4.0
+  '@scope/direct':
+    specifier: ^2.0.0
+    version: 2.1.0
+
+devDependencies:
+  vite:
+    specifier: ^4.5.0
+    version: 4.5.14(peer@1.0.0)
+
+packages:
+
+  /@scope/name/1.2.3:
+    resolution: {integrity: sha512-scoped-legacy}
+    dev: false
+
+  /next@13.4.0:
+    resolution: {integrity: sha512-next-legacy}
+
+  /vite/4.5.14_peer@1.0.0:
+    resolution: {integrity: sha512-vite-legacy}
+`;
+
+test('pnpm v9: readPnpmLock parses importers + packages/snapshots (scoped peers, duplicates, link skipped)', () => {
+  const dir = path.join(tmp, 'pnpm-v9-unit');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), PNPM_V9_LOCK);
+  const pkgJson = {
+    name: 'pnpm-unit', version: '1.0.0',
+    dependencies: {
+      next: '16.2.6',
+      '@scope/direct': '^2.0.0',
+      'inline-map': '^1.0.0',
+      'inline-scalar': '^2.0.0',
+      'linked-pkg': '^1.0.0',
+      '@imsankz/seoflow': 'link:../seoflow',
+    },
+    devDependencies: { vite: '7.3.2' },
+    optionalDependencies: { 'opt-pkg': '^3.0.0' },
+  };
+  writeJson(path.join(dir, 'package.json'), pkgJson);
+
+  const lock = secflow.readPnpmLock(dir);
+  assert.ok(lock, 'readPnpmLock returned null for a pnpm-lock.yaml repo');
+  assert.strictEqual(lock.importers.get('next'), '16.2.6');
+  assert.strictEqual(lock.importers.get('@scope/direct'), '2.0.1');
+  assert.strictEqual(lock.importers.get('vite'), '7.3.2');
+  assert.strictEqual(lock.importers.get('opt-pkg'), '3.1.0');
+  assert.strictEqual(lock.importers.get('inline-map'), '1.4.0');
+  assert.strictEqual(lock.importers.get('inline-scalar'), '2.0.0');
+  assert.strictEqual(lock.importers.has('linked-pkg'), false, 'link: dep must not be an importer version');
+  assert.strictEqual(lock.importers.has('@imsankz/seoflow'), false, 'link: dep must not be an importer version');
+  assert.strictEqual(lock.packages.has('not-semver'), false, 'non-semver package key must be skipped');
+  assert.deepStrictEqual([...lock.packages.get('dup')].sort(), ['1.0.0', '2.0.0']);
+  assert.deepStrictEqual([...lock.packages.get('@scope/pkg')], ['1.2.3']);
+  assert.deepStrictEqual([...lock.packages.get('next')], ['16.2.6']);
+  assert.strictEqual(lock.packages.has('@imsankz/seoflow'), false);
+
+  const targets = secflow.advisoryTargets(dir, pkgJson, null);
+  const keys = targets.map(t => `${t.name}@${t.version}`);
+  for (const want of [
+    'next@16.2.6', '@scope/direct@2.0.1', 'inline-map@1.4.0', 'inline-scalar@2.0.0',
+    'vite@7.3.2', 'opt-pkg@3.1.0', '@scope/pkg@1.2.3', 'dup@1.0.0', 'dup@2.0.0',
+  ]) {
+    assert.ok(keys.includes(want), `advisoryTargets missing ${want}: ${JSON.stringify(keys)}`);
+  }
+  assert.strictEqual(keys.length, 9, `expected 9 unique targets, got ${JSON.stringify(keys)}`);
+  assert.strictEqual(keys.filter(k => k === 'dup@1.0.0').length, 1, 'duplicate name@version must dedupe');
+  assert.ok(!keys.some(k => k.includes('linked-pkg')), 'link: dep must not become a target');
+  assert.ok(!keys.some(k => k.includes('@imsankz/seoflow')), 'link: dep must not become a target');
+  assert.ok(targets.findIndex(t => t.direct) < targets.findIndex(t => !t.direct), 'direct deps must order before transitive');
+  const nextTarget = targets.find(t => t.name === 'next');
+  assert.deepStrictEqual(nextTarget, { name: 'next', version: '16.2.6', direct: true });
+  assert.deepStrictEqual(targets.find(t => t.name === '@scope/pkg'), { name: '@scope/pkg', version: '1.2.3', direct: false });
+});
+
+test('pnpm v6 legacy: /@scope/name/1.2.3 + /name@1.2.3 keys and top-level root deps parse', () => {
+  const dir = path.join(tmp, 'pnpm-v6-legacy');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), PNPM_V6_LOCK);
+  const lock = secflow.readPnpmLock(dir);
+  assert.ok(lock, 'readPnpmLock returned null for a v6 pnpm-lock.yaml');
+  assert.strictEqual(lock.importers.get('next'), '13.4.0');
+  assert.strictEqual(lock.importers.get('@scope/direct'), '2.1.0');
+  assert.strictEqual(lock.importers.get('vite'), '4.5.14');
+  assert.deepStrictEqual([...lock.packages.get('@scope/name')], ['1.2.3']);
+  assert.deepStrictEqual([...lock.packages.get('next')], ['13.4.0']);
+  assert.deepStrictEqual([...lock.packages.get('vite')], ['4.5.14']);
+  assert.strictEqual(lock.packages.size, 3);
+});
+
+test('advisory: pnpm-lock-only repo resolves direct from importers + transitive/OSV advisories emit', () => {
+  const mock = startMock({
+    advisories: {
+      'acme/pnpm-direct': [
+        ghsaFixture('GHSA-pnpm-0000-0001', 'direct-lib: pnpm importer version advisory', 'high', [
+          npmEntry('direct-lib', '>= 1.0.0, < 1.3.0', '1.3.0'),
+        ]),
+      ],
+      'acme/pnpm-trans': [
+        ghsaFixture('GHSA-pnpm-0000-0002', 'vuln-trans: transitive pnpm advisory', 'critical', [
+          npmEntry('vuln-trans', '>= 0.9.0, < 0.9.2', '0.9.2'),
+        ]),
+      ],
+    },
+    registry: {
+      'direct-lib': { repository: 'https://github.com/acme/pnpm-direct' },
+      'vuln-trans': { repository: 'github:acme/pnpm-trans' },
+    },
+    osv: {
+      '@scope/pkg@1.2.3': [
+        {
+          id: 'GHSA-pnpm-0000-0003', summary: 'scoped pnpm OSV advisory', aliases: ['CVE-2026-4444'],
+          database_specific: { severity: 'HIGH' },
+          affected: [{ package: { ecosystem: 'npm', name: '@scope/pkg' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '1.2.4' }] }] }],
+        },
+      ],
+    },
+  });
+  try {
+    const dir = path.join(tmp, 'pnpm-e2e');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(dir, 'package.json'), {
+      name: 'pnpm-e2e', version: '1.0.0',
+      dependencies: { 'direct-lib': '^1.0.0', '@imsankz/seoflow': 'link:../seoflow' },
+    });
+    fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      direct-lib:
+        specifier: ^1.0.0
+        version: 1.2.3(peer@1.0.0)
+      '@imsankz/seoflow':
+        specifier: link:../seoflow
+        version: link:../seoflow
+
+packages:
+
+  direct-lib@1.2.3:
+    resolution: {integrity: sha512-d}
+
+  vuln-trans@0.9.0:
+    resolution: {integrity: sha512-t}
+
+  '@scope/pkg@1.2.3':
+    resolution: {integrity: sha512-s}
+
+snapshots:
+
+  direct-lib@1.2.3(peer@1.0.0):
+    dependencies:
+      peer: 1.0.0
+
+  vuln-trans@0.9.0(peer@1.0.0):
+    dependencies:
+      peer: 1.0.0
+`);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'package-lock.json')), false);
+    assert.strictEqual(fs.existsSync(path.join(dir, 'node_modules')), false);
+
+    const r = run(['scan', '--path', dir, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+
+    const direct = adv.find(f => f.match === 'direct-lib@1.2.3');
+    assert.ok(direct, `direct dep version must resolve from importers: ${JSON.stringify(adv)}`);
+    assert.ok(direct.rule.startsWith('GHSA-pnpm-0000-0001:'));
+    assert.strictEqual(direct.severity, 'high');
+    assert.ok(direct.message.includes('fixed in 1.3.0'), direct.message);
+
+    const trans = adv.find(f => f.match === 'vuln-trans@0.9.0');
+    assert.ok(trans, `transitive pnpm package advisory missing: ${JSON.stringify(adv)}`);
+    assert.ok(trans.rule.startsWith('GHSA-pnpm-0000-0002:'));
+    assert.strictEqual(trans.severity, 'critical');
+    assert.ok(trans.message.includes('fixed in 0.9.2'), trans.message);
+
+    const osv = adv.find(f => f.match === '@scope/pkg@1.2.3');
+    assert.ok(osv, `OSV batch must cover pnpm packages: ${JSON.stringify(adv)}`);
+    assert.ok(osv.rule.startsWith('GHSA-pnpm-0000-0003:'));
+    assert.strictEqual(osv.severity, 'high');
+    assert.ok(osv.message.includes('fixed in 1.2.4'), osv.message);
+
+    assert.strictEqual(adv.length, 3, `expected 3 advisory findings, got ${JSON.stringify(adv.map(f => f.match))}`);
+    assert.strictEqual(adv.some(f => f.match.startsWith('@imsankz/seoflow')), false);
+    const reqs = mock.log();
+    assert.ok(reqs.includes('GET /direct-lib/latest'), `direct registry lookup missing:\n${reqs}`);
+    assert.ok(reqs.includes('GET /vuln-trans/latest'), `transitive registry lookup missing:\n${reqs}`);
+    assert.ok(reqs.includes('POST /v1/querybatch'), 'OSV batch not called');
+    assert.strictEqual(r.status, 1, 'critical/high pnpm advisories should block');
+  } finally { mock.stop(); }
+});
+
+const PNPM_ONLY_MOCK = {
+  advisories: {
+    'acme/pnpm-only': [
+      ghsaFixture('GHSA-pnpm-0000-0010', 'only-lib: pnpm-only advisory', 'high', [
+        npmEntry('only-lib', '>= 1.0.0, < 1.2.0', '1.2.0'),
+      ]),
+    ],
+  },
+  registry: { 'only-lib': { repository: 'https://github.com/acme/pnpm-only' } },
+  osv: {},
+};
+
+test('npm audit: pnpm-only repo skips with warning (npm not spawned); advisory still reports', () => {
+  const mock = startMock(PNPM_ONLY_MOCK);
+  try {
+    const dir = path.join(tmp, 'pnpm-npm-audit-skip');
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, 'package.json'), { name: 'pnpm-only', version: '1.0.0', dependencies: { 'only-lib': '^1.0.0' } });
+    fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      only-lib:
+        specifier: ^1.0.0
+        version: 1.1.0
+
+packages:
+
+  only-lib@1.1.0:
+    resolution: {integrity: sha512-o}
+`);
+    const binDir = path.join(dir, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const marker = path.join(dir, 'npm-spawned.txt');
+    shim(binDir, 'npm', `#!/bin/sh\necho spawned > '${marker}'\necho '{}'\nexit 0\n`);
+    const env = { ...mock.env, SECFLOW_NO_NETWORK: '', PATH: `${binDir}:${process.env.PATH}` };
+
+    const r = run(['scan', '--path', dir, '--skip', 'gitleaks,trivy,regex', '--json'], { env });
+    assert.strictEqual(fs.existsSync(marker), false, 'npm must not be spawned when there is no npm lockfile');
+    assert.ok(r.stderr.includes('warn: npm audit skipped — no npm lockfile (pnpm/yarn repo); advisory engine still runs'),
+      `npm-audit skip warning missing: ${r.stderr.slice(0, 400)}`);
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'npm-audit').length, 0, 'no npm-audit findings without an npm lockfile');
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    assert.ok(adv.some(f => f.match === 'only-lib@1.1.0' && f.rule.startsWith('GHSA-pnpm-0000-0010:')),
+      `advisory engine must still report: ${JSON.stringify(adv)}`);
+    assert.strictEqual(r.status, 1, 'advisory high should still block');
+  } finally { mock.stop(); }
+});
+
+test('npm audit: ENOLOCK JSON with no vulnerabilities key logs the skip warning (not silent "no vulns")', () => {
+  const mock = startMock(PNPM_ONLY_MOCK);
+  try {
+    const dir = path.join(tmp, 'npm-enolock-skip');
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, 'package.json'), { name: 'enolock-demo', version: '1.0.0', dependencies: { 'only-lib': '^1.0.0' } });
+    writeJson(path.join(dir, 'package-lock.json'), {
+      name: 'enolock-demo', lockfileVersion: 3,
+      packages: { '': { name: 'enolock-demo', version: '1.0.0' }, 'node_modules/only-lib': { version: '1.1.0' } },
+    });
+    const binDir = path.join(dir, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const marker = path.join(dir, 'npm-spawned.txt');
+    const enolock = JSON.stringify({ error: { code: 'ENOLOCK', summary: 'This command requires an existing lockfile.' } });
+    shim(binDir, 'npm', `#!/bin/sh\necho spawned > '${marker}'\ncat <<'EOF'\n${enolock}\nEOF\nexit 1\n`);
+    const env = { ...mock.env, SECFLOW_NO_NETWORK: '', PATH: `${binDir}:${process.env.PATH}` };
+
+    const r = run(['scan', '--path', dir, '--skip', 'gitleaks,trivy,regex', '--json'], { env });
+    assert.strictEqual(fs.existsSync(marker), true, 'npm should have been probed when a package-lock exists');
+    assert.ok(r.stderr.includes('warn: npm audit skipped — no npm lockfile (pnpm/yarn repo); advisory engine still runs'),
+      `ENOLOCK skip warning missing: ${r.stderr.slice(0, 400)}`);
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'npm-audit').length, 0, 'ENOLOCK must not yield npm-audit findings');
+    assert.ok(out.findings.some(f => f.engine === 'advisory' && f.match === 'only-lib@1.1.0'),
+      `advisory engine must still report after ENOLOCK: ${JSON.stringify(out.findings)}`);
+    assert.strictEqual(r.status, 1);
+  } finally { mock.stop(); }
+});
+
+test('advisoryTargets: package-lock preferred when both lockfiles exist (pnpm not merged)', () => {
+  const dir = path.join(tmp, 'both-locks');
+  fs.mkdirSync(dir, { recursive: true });
+  const pkgJson = { name: 'both', version: '1.0.0', dependencies: { 'lock-direct': '1.0.0' } };
+  writeJson(path.join(dir, 'package.json'), pkgJson);
+  const lockPackages = {
+    '': { name: 'both', version: '1.0.0' },
+    'node_modules/lock-direct': { version: '1.0.0' },
+    'node_modules/lock-trans': { version: '2.0.0' },
+    'node_modules/lock-dev': { version: '3.0.0', dev: true },
+  };
+  writeJson(path.join(dir, 'package-lock.json'), { name: 'both', lockfileVersion: 3, packages: lockPackages });
+  fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), `lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      pnpm-direct:
+        specifier: ^1.0.0
+        version: 9.9.9
+
+packages:
+
+  pnpm-only@8.8.8:
+    resolution: {integrity: sha512-p}
+`);
+  const targets = secflow.advisoryTargets(dir, pkgJson, lockPackages);
+  assert.deepStrictEqual(targets, [
+    { name: 'lock-direct', version: '1.0.0', direct: true },
+    { name: 'lock-trans', version: '2.0.0', direct: false },
+  ]);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

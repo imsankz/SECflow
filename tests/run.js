@@ -528,7 +528,11 @@ const server = http.createServer((req, res) => {
     const m = url.pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/security-advisories$/);
     if (m) {
       const entry = (cfg.advisories || {})[m[1] + '/' + m[2]];
-      if (entry && entry.status) return send(res, entry.status, { message: 'mock error' });
+      if (entry && entry.status) {
+        res.writeHead(entry.status, { 'content-type': 'application/json', ...(entry.headers || {}) });
+        res.end(JSON.stringify({ message: 'mock error' }));
+        return;
+      }
       return send(res, 200, entry || []);
     }
     if (url.pathname === '/v1/querybatch' && req.method === 'POST') {
@@ -606,6 +610,45 @@ const ADVISORY_YML = [
   'failOn: critical, high',
   '',
 ].join('\n');
+
+function advisoryProject(tag, packages) {
+  const dir = path.join(tmp, `advisory-${tag}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'secflow.yml'), ADVISORY_YML);
+  writeJson(path.join(dir, 'package.json'), { name: tag, version: '1.0.0' });
+  const lock = { lockfileVersion: 3, packages: { '': { name: tag, version: '1.0.0' } } };
+  let i = 0;
+  for (const { name, versions } of packages) {
+    for (const version of versions) {
+      lock.packages[`node_modules/case${i++}/node_modules/${name}`] = { version };
+    }
+  }
+  writeJson(path.join(dir, 'package-lock.json'), lock);
+  return dir;
+}
+
+function ghsaFixture(id, summary, severity, vulnerabilities) {
+  return {
+    ghsa_id: id, severity, summary, html_url: `https://github.com/advisories/${id}`, withdrawn_at: null,
+    identifiers: [{ type: 'GHSA', value: id }], vulnerabilities,
+  };
+}
+
+function npmEntry(name, range, patched) {
+  return { package: { ecosystem: 'npm', name }, vulnerable_version_range: range, patched_versions: patched };
+}
+
+// Scan one fixture project and return the sorted set of affected versions for
+// `ghsaId` on `pkgName` from the advisory engine.
+function affectedVersions(tag, pkgName, versions, config, ghsaId) {
+  const mock = startMock(config);
+  try {
+    const dir = advisoryProject(tag, [{ name: pkgName, versions }]);
+    const r = run(['scan', '--path', dir, '--json'], { env: mock.env });
+    const findings = JSON.parse(r.stdout).findings.filter(f => f.engine === 'advisory' && f.rule.startsWith(`${ghsaId}:`));
+    return findings.map(f => f.match.slice(`${pkgName}@`.length)).sort();
+  } finally { mock.stop(); }
+}
 
 const MOCK_ADV_CONFIG = {
   advisories: {
@@ -812,6 +855,276 @@ test('repo slug normalization for every npm repository form', () => {
   assert.strictEqual(slug('https://gitlab.com/acme/lib-i'), null);
   assert.strictEqual(slug(''), null);
   assert.strictEqual(slug(undefined), null);
+});
+
+test('advisoryTargets: direct first, transitive non-dev only, deduped', () => {
+  const dir = path.join(tmp, 'targets-unit');
+  fs.mkdirSync(path.join(dir, 'node_modules', 'dep-a'), { recursive: true });
+  writeJson(path.join(dir, 'node_modules', 'dep-a', 'package.json'), { name: 'dep-a', version: '1.0.0' });
+  const targets = secflow.advisoryTargets(dir, {
+    dependencies: { 'dep-a': '^1.0.0', 'file-dep': 'file:../x' },
+    devDependencies: { 'dev-only': '^3.0.0' },
+  }, {
+    '': { name: 'root', version: '1.0.0' },
+    'node_modules/dep-a': { version: '1.0.0' },
+    'node_modules/dep-a/node_modules/trans-b': { version: '2.0.0' },
+    'node_modules/dep-a/node_modules/dep-a': { version: '1.0.0' },
+    'node_modules/dev-only': { version: '3.0.0', dev: true },
+    'node_modules/dev-trans': { version: '5.0.0', dev: true },
+    'node_modules/linked': { version: '4.0.0', link: true },
+  });
+  assert.deepStrictEqual(targets, [
+    { name: 'dep-a', version: '1.0.0', direct: true },
+    { name: 'dev-only', version: '3.0.0', direct: true },
+    { name: 'trans-b', version: '2.0.0', direct: false },
+  ]);
+});
+
+test('isPatchedVersion: open-ended GHSA ranges honour patched_versions', () => {
+  const p = secflow.isPatchedVersion;
+  assert.strictEqual(p('16.4.6', '16.5.2'), false, '16.4.6 is still vulnerable before 16.5.2');
+  assert.strictEqual(p('16.5.2', '16.5.2'), true);
+  assert.strictEqual(p('16.5.3', '16.5.2'), true);
+  assert.strictEqual(p('16.4.6', '16.3.?'), true, 'wildcard patch clears later 16.x releases');
+  assert.strictEqual(p('16.5.3', '15.5.14, 16.1.7'), true, 'multi-line fix list clears 16.5.3');
+  assert.strictEqual(p('15.6.0', '15.5.14, 16.1.7'), true, 'same release line patched at 15.5.14');
+  assert.strictEqual(p('15.5.13', '15.5.14, 16.1.7'), false, 'just before the 15.x fix');
+  assert.strictEqual(p('14.0.6', '14.0.9'), false);
+  assert.strictEqual(p('14.0.9', '14.0.9'), true);
+  assert.strictEqual(p('14.0.6', '>= 14.0.2'), true, 'comparator patched_versions');
+  assert.strictEqual(p('16.5.3', '≤15.0.4 and ≥15.2.0'), true, 'unicode/and patched grammar');
+  assert.strictEqual(p('16.5.3', 'none'), false);
+  assert.strictEqual(p('16.5.3', ''), false);
+  assert.strictEqual(p('16.5.3', undefined), false);
+});
+
+test('advisory: open-ended repo range with a later patched_versions is not a finding', () => {
+  // Mirrors vercel/next.js: GHSA-39w2 range `>= 16.0.0` patched `16.3.?` must
+  // NOT fire for next@16.4.6 / 16.5.3; GHSA-7v27 range `>= 16.0.0, <= 16.5.1`
+  // patched `16.5.2` must fire for 16.4.6 only.
+  const mock = startMock({
+    advisories: {
+      'vercel/next.js': [
+        {
+          ghsa_id: 'GHSA-fixd-0000-0001', severity: 'medium', summary: 'patched in 16.3.x',
+          withdrawn_at: null, html_url: '',
+          identifiers: [{ type: 'GHSA', value: 'GHSA-fixd-0000-0001' }],
+          vulnerabilities: [
+            { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 16.0.0', patched_versions: '16.3.?' },
+            { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 15.0.0', patched_versions: '15.5.?' },
+          ],
+        },
+        {
+          ghsa_id: 'GHSA-open-0000-0002', severity: 'high', summary: 'open range, fixed in 16.5.2',
+          withdrawn_at: null, html_url: '',
+          identifiers: [{ type: 'GHSA', value: 'GHSA-open-0000-0002' }],
+          vulnerabilities: [
+            { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 16.0.0, <= 16.5.1', patched_versions: '16.5.2' },
+            { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 15.5.0, <= 15.5.29', patched_versions: '15.5.31' },
+          ],
+        },
+      ],
+    },
+    registry: {},
+    osv: {},
+  });
+  try {
+    const mk = (name, version) => {
+      const p = path.join(tmp, name);
+      fs.mkdirSync(path.join(p, 'node_modules', 'next'), { recursive: true });
+      fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+      writeJson(path.join(p, 'package.json'), { name, version: '1.0.0', dependencies: { next: `^${version}` } });
+      writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { name, version: '1.0.0' }, 'node_modules/next': { version } } });
+      writeJson(path.join(p, 'node_modules', 'next', 'package.json'), { name: 'next', version, repository: { type: 'git', url: 'git+https://github.com/vercel/next.js.git' } });
+      return p;
+    };
+
+    const oldP = mk('fp-next-1646', '16.4.6');
+    const rOld = run(['scan', '--path', oldP, '--json'], { env: mock.env });
+    assert.strictEqual(rOld.status, 1, `16.4.6 must still block on the fresh high advisory, got ${rOld.status}: ${rOld.stderr.slice(0, 300)}`);
+    const oldAdv = JSON.parse(rOld.stdout).findings.filter(f => f.engine === 'advisory');
+    assert.deepStrictEqual(oldAdv.map(f => f.rule.split(':')[0]), ['GHSA-open-0000-0002'], `only the 16.4.6-vulnerable advisory may fire: ${JSON.stringify(oldAdv)}`);
+    assert.strictEqual(oldAdv[0].match, 'next@16.4.6');
+    assert.ok(oldAdv[0].message.includes('fixed in 16.5.2'), oldAdv[0].message);
+
+    const curP = mk('fp-next-1653', '16.5.3');
+    const rCur = run(['scan', '--path', curP, '--json'], { env: mock.env });
+    assert.strictEqual(rCur.status, 0, `16.5.3 is past both fixes and must exit 0, got ${rCur.status}: ${rCur.stderr.slice(0, 300)}`);
+    assert.strictEqual(JSON.parse(rCur.stdout).findings.filter(f => f.engine === 'advisory').length, 0, 'no advisory findings for next@16.5.3');
+  } finally { mock.stop(); }
+});
+
+test('normalizeRepoRange: open-ended multi-lower-bound chains → lowest bound; bounded untouched', () => {
+  const n = secflow.normalizeRepoRange;
+  assert.strictEqual(n('>= 13.3, >= 14, >=15, >=16'), '>= 13.3');
+  assert.strictEqual(n('>=14.3.0-canary.77, >=15, >=16'), '>= 14.3.0-canary.77');
+  assert.strictEqual(n('>= 14, >= 13.3'), '>= 13.3');
+  assert.strictEqual(n('>= 16.0.0'), '>= 16.0.0');
+  assert.strictEqual(n('>= 16.0.0, < 16.5.2'), '>= 16.0.0, < 16.5.2');
+  assert.strictEqual(n('>= 16.0.0, <= 16.5.1'), '>= 16.0.0, <= 16.5.1');
+  assert.strictEqual(n('>=10.4.0, <=15.0.4'), '>=10.4.0, <=15.0.4');
+  assert.strictEqual(n('> 1.0.0, >= 2.0.0'), '> 1.0.0');
+  assert.strictEqual(n('> 1.0.0, >= 1.0.0'), '>= 1.0.0');
+  assert.strictEqual(n('*'), '*');
+  assert.strictEqual(n('^1.2.3'), '^1.2.3');
+  assert.strictEqual(n(''), '');
+});
+
+test('isPatchedVersion: 5j59-shaped per-minor floor matrix (canary lines)', () => {
+  const p = secflow.isPatchedVersion;
+  const patched = '14.2.35, 15.0.7, 15.1.11, 15.2.8, 15.3.8, 15.4.10, 15.5.9, 15.6.0-canary.60, 16.0.10, 16.1.0-canary.19';
+  // affected (false) vs patched (true) per the review card matrix
+  assert.strictEqual(p('16.1.0-canary.17', patched), false, '16.1.0-canary.17 < 16.1.0-canary.19 → affected');
+  assert.strictEqual(p('16.1.0-canary.18', patched), false, '16.1.0-canary.18 < 16.1.0-canary.19 → affected');
+  assert.strictEqual(p('16.1.0-canary.19', patched), true);
+  assert.strictEqual(p('16.0.9', patched), false);
+  assert.strictEqual(p('16.0.10', patched), true);
+  assert.strictEqual(p('16.5.3', patched), true);
+  assert.strictEqual(p('14.1.0', patched), false, '14.1.0 below the 14.2.35 fix → affected');
+  assert.strictEqual(p('14.2.34', patched), false);
+  assert.strictEqual(p('14.2.35', patched), true);
+  assert.strictEqual(p('15.6.0-canary.1', patched), false);
+  assert.strictEqual(p('15.6.0-canary.59', patched), false);
+  assert.strictEqual(p('15.6.0-canary.60', patched), true);
+  assert.strictEqual(p('15.6.0', patched), true, 'release > canary.60 → patched');
+  assert.strictEqual(p('15.5.10', patched), true);
+});
+
+test('isPatchedVersion: major-newer fixes clear, higher-major-only fixes do not', () => {
+  const p = secflow.isPatchedVersion;
+  assert.strictEqual(p('17.0.0', '16.5.2'), true, 'newer major than every listed fix is patched');
+  assert.strictEqual(p('14.0.9', '15.0.5'), false, 'fix only on a newer major → older line not cleared');
+  assert.strictEqual(p('13.5.8', '13.5.7, 14.2.10'), true, 'same-major floor 13.5.7 at/behind installed clears');
+  assert.strictEqual(p('13.5.6', '13.5.7, 14.2.10'), false, 'same-major floor ahead of installed → affected');
+});
+
+test('isPatchedVersion: 9qr9-shaped per-minor floor matrix (v-prefixed fixes)', () => {
+  const p = secflow.isPatchedVersion;
+  const patched = 'v16.0.7, v15.5.7, v15.4.8, v15.3.6, v15.2.6, v15.1.9, v15.0.5, 15.6.0-canary.58, 16.1.0-canary.12';
+  assert.strictEqual(p('16.0.6', patched), false);
+  assert.strictEqual(p('16.0.7', patched), true);
+  assert.strictEqual(p('15.5.6', patched), false);
+  assert.strictEqual(p('15.5.7', patched), true);
+  assert.strictEqual(p('16.1.0-canary.11', patched), false);
+  assert.strictEqual(p('16.1.0-canary.12', patched), true);
+  assert.strictEqual(p('16.5.3', patched), true);
+  assert.strictEqual(p('15.6.0-canary.57', patched), false, 'below 15.6.0-canary.58 → affected');
+  assert.strictEqual(p('15.6.0-canary.58', patched), true);
+  assert.strictEqual(p('15.6.0-canary.59', patched), true, 'above 15.6.0-canary.58 → patched');
+  assert.strictEqual(p('15.6.0', patched), true);
+});
+
+test('advisory: 5j59-shaped multi-lower-bound range + canary floors (end-to-end matrix)', () => {
+  const PATCHED = '14.2.35, 15.0.7, 15.1.11, 15.2.8, 15.3.8, 15.4.10, 15.5.9, 15.6.0-canary.60, 16.0.10, 16.1.0-canary.19';
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-5j59-xgg2-r9c4', 'next: 5j59-shaped advisory', 'high', [
+          npmEntry('next', '>= 13.3, >= 14, >=15, >=16', PATCHED),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const versions = [
+    '13.2.9', '14.1.0', '14.2.34', '14.2.35', '15.0.7', '15.5.10',
+    '15.6.0-canary.1', '15.6.0-canary.59', '15.6.0-canary.60', '15.6.0',
+    '16.0.9', '16.0.10', '16.1.0-canary.17', '16.1.0-canary.18', '16.1.0-canary.19', '16.5.3',
+  ];
+  const got = affectedVersions('5j59-shape', 'next', versions, config, 'GHSA-5j59-xgg2-r9c4');
+  assert.deepStrictEqual(got, [
+    '14.1.0', '14.2.34', '15.6.0-canary.1', '15.6.0-canary.59',
+    '16.0.9', '16.1.0-canary.17', '16.1.0-canary.18',
+  ]);
+});
+
+test('advisory: 9qr9-shaped multi-lower-bound range + per-line patched (end-to-end matrix)', () => {
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-9qr9-h5gf-34mp', 'next: 9qr9-shaped advisory', 'high', [
+          npmEntry('next', '>=14.3.0-canary.77, >=15, >=16',
+            'v16.0.7, v15.5.7, v15.4.8, v15.3.6, v15.2.6, v15.1.9, v15.0.5, 15.6.0-canary.58, 16.1.0-canary.12'),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const versions = [
+    '14.3.0-canary.76', '15.5.6', '15.6.0-canary.57', '15.6.0-canary.58',
+    '16.0.6', '16.0.7', '16.1.0-canary.11', '16.1.0-canary.12', '16.5.3',
+  ];
+  const got = affectedVersions('9qr9-shape', 'next', versions, config, 'GHSA-9qr9-h5gf-34mp');
+  assert.deepStrictEqual(got, ['15.5.6', '15.6.0-canary.57', '16.0.6', '16.1.0-canary.11']);
+});
+
+test('advisory: gp8f two-entry advisory clears patched 13.5.7/13.5.8 via consolidated patched_versions', () => {
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-gp8f-8m3g-qvj9', 'next: gp8f two-entry advisory', 'high', [
+          npmEntry('next', '>=13.5.1', '13.5.7'),
+          npmEntry('next', '<14.2.10', '14.2.10'),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const versions = ['13.5.6', '13.5.7', '13.5.8', '14.1.0', '14.2.9', '14.2.10', '15.0.0', '16.5.3'];
+  const got = affectedVersions('gp8f-shape', 'next', versions, config, 'GHSA-gp8f-8m3g-qvj9');
+  assert.deepStrictEqual(got, ['13.5.6', '14.1.0', '14.2.9']);
+});
+
+test('advisory: bounded next range still trusts satisfiesRange (16.4.6 matches >= 16.0.0, < 16.5.2; 16.5.2 not)', () => {
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-bnd1-0000-0001', 'next: bounded range advisory', 'high', [
+          npmEntry('next', '>= 16.0.0, < 16.5.2', '16.5.2'),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const got = affectedVersions('bounded-next', 'next', ['16.4.6', '16.5.2'], config, 'GHSA-bnd1-0000-0001');
+  assert.deepStrictEqual(got, ['16.4.6']);
+});
+
+test('advisory: bounded glob range still trusts satisfiesRange (14.0.9 matches >=10.4.0, <=15.0.4; 15.0.5 not)', () => {
+  const config = {
+    advisories: {
+      'isaacs/node-glob': [
+        ghsaFixture('GHSA-glob-0000-0002', 'glob: bounded range advisory', 'high', [
+          npmEntry('glob', '>=10.4.0, <=15.0.4', '15.0.5'),
+        ]),
+      ],
+    },
+    registry: { glob: { repository: 'https://github.com/isaacs/node-glob' } },
+    osv: {},
+  };
+  const got = affectedVersions('bounded-glob', 'glob', ['14.0.9', '15.0.5'], config, 'GHSA-glob-0000-0002');
+  assert.deepStrictEqual(got, ['14.0.9']);
+});
+
+test('advisory: sibling entry patched_versions clears a match even when the matched entry lists none', () => {
+  const config = {
+    advisories: {
+      'acme/two-entry': [
+        ghsaFixture('GHSA-sibl-0000-0001', 'two-entry consolidated fix', 'high', [
+          npmEntry('lib-x', '>=1.0.0', ''),
+          npmEntry('lib-x', '<1.2.0', '1.2.0'),
+        ]),
+      ],
+    },
+    registry: { 'lib-x': { repository: 'https://github.com/acme/two-entry' } },
+    osv: {},
+  };
+  const got = affectedVersions('sibling-patched', 'lib-x', ['1.1.9', '1.2.0'], config, 'GHSA-sibl-0000-0001');
+  assert.deepStrictEqual(got, ['1.1.9']);
 });
 
 test('severity mapping: critical/high pass through, rest → warning', () => {
@@ -1098,6 +1411,211 @@ test('advisory: GitHub 403 rate limit warns once and continues with other repos'
     assert.ok(la && la.message.startsWith('OSV advisory'), `rate-limited repo must not contribute a GitHub-sourced finding: ${JSON.stringify(la)}`);
     assert.ok(adv.some(f => f.rule.startsWith('GHSA-cccc-2222-cccc')), 'other repos must still be scanned');
     assert.strictEqual(mock.log().split('\n').filter(x => x.startsWith('GET /repos/acme/mono/')).length, 1, 'rate-limited repo should be attempted once (cached)');
+  } finally { mock.stop(); }
+});
+
+// ---------- advisory engine: transitive non-dev coverage (v0.5.1) ----------
+
+test('advisory: transitive non-dev package gets its repo advisory (glob GHSA class)', () => {
+  const mock = startMock({
+    advisories: {
+      'isaacs/node-glob': [
+        {
+          ghsa_id: 'GHSA-ph72-6qx5-m2gq', severity: 'low',
+          summary: 'node-glob: path traversal via crafted pattern',
+          html_url: 'https://github.com/isaacs/node-glob/security/advisories/GHSA-ph72-6qx5-m2gq',
+          withdrawn_at: null, identifiers: [{ type: 'GHSA', value: 'GHSA-ph72-6qx5-m2gq' }],
+          vulnerabilities: [
+            { package: { ecosystem: 'npm', name: 'vuln-trans' }, vulnerable_version_range: '>= 1.0.0, <= 1.0.4', patched_versions: '1.0.5' },
+          ],
+        },
+      ],
+      'acme/dev-only': [
+        {
+          ghsa_id: 'GHSA-devo-0000-0001', severity: 'critical', summary: 'dev-only transitive advisory',
+          withdrawn_at: null, html_url: '',
+          vulnerabilities: [
+            { package: { ecosystem: 'npm', name: 'dev-trans' }, vulnerable_version_range: '*', patched_versions: '9.9.9' },
+          ],
+        },
+      ],
+    },
+    registry: {
+      'vuln-trans': { repository: { type: 'git', url: 'git+https://github.com/isaacs/node-glob.git' } },
+      'dev-trans': { repository: 'acme/dev-only' },
+    },
+    osv: {},
+  });
+  try {
+    const p = path.join(tmp, 'advisory-transitive');
+    fs.mkdirSync(path.join(p, 'node_modules', 'a'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'trans-demo', version: '1.0.0', dependencies: { a: '^1.0.0' } });
+    writeJson(path.join(p, 'package-lock.json'), {
+      name: 'trans-demo', lockfileVersion: 3,
+      packages: {
+        '': { name: 'trans-demo', version: '1.0.0' },
+        'node_modules/a': { version: '1.0.0' },
+        'node_modules/a/node_modules/vuln-trans': { version: '1.0.0' },
+        'node_modules/dev-trans': { version: '1.0.0', dev: true },
+      },
+    });
+    writeJson(path.join(p, 'node_modules', 'a', 'package.json'), { name: 'a', version: '1.0.0', repository: 'acme/a' });
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    const f = adv.find(x => x.match === 'vuln-trans@1.0.0');
+    assert.ok(f, `transitive advisory missing: ${JSON.stringify(adv)}`);
+    assert.strictEqual(f.engine, 'advisory');
+    assert.ok(f.rule.startsWith('GHSA-ph72-6qx5-m2gq:'), `rule should carry the GHSA id: ${f.rule}`);
+    assert.strictEqual(f.severity, 'warning', 'low severity maps to warning');
+    assert.ok(f.message.includes('(low)'), `message should carry the advisory severity: ${f.message}`);
+    assert.ok(f.message.includes('fixed in 1.0.5'), `message should carry the patched version: ${f.message}`);
+    // dev-only transitive package is never queried or reported
+    assert.strictEqual(adv.some(x => x.match.startsWith('dev-trans@')), false, 'dev-only transitive must be skipped');
+    const reqs = mock.log();
+    assert.ok(reqs.includes('GET /vuln-trans/latest'), `transitive registry lookup missing:\n${reqs}`);
+    assert.strictEqual(reqs.includes('/dev-trans/latest'), false, `dev-only transitive registry lookup happened:\n${reqs}`);
+    assert.strictEqual(reqs.includes('acme/dev-only'), false, `dev-only transitive repo was queried:\n${reqs}`);
+    // low severity stays below the default fail threshold
+    assert.strictEqual(r.status, 0, `low advisory should not block default failOn, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+  } finally { mock.stop(); }
+});
+
+test('advisory: dev-only transitive package is never queried or reported', () => {
+  const mock = startMock({
+    advisories: {
+      'acme/dev-only': [
+        {
+          ghsa_id: 'GHSA-devo-0000-0002', severity: 'critical', summary: 'dev-only transitive advisory',
+          withdrawn_at: null, html_url: '',
+          vulnerabilities: [
+            { package: { ecosystem: 'npm', name: 'dev-trans' }, vulnerable_version_range: '*', patched_versions: '9.9.9' },
+          ],
+        },
+      ],
+    },
+    registry: { 'dev-trans': { repository: 'acme/dev-only' } },
+    osv: {},
+  });
+  try {
+    const p = path.join(tmp, 'advisory-dev-transitive');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'dev-demo', version: '1.0.0' });
+    writeJson(path.join(p, 'package-lock.json'), {
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'dev-demo', version: '1.0.0' },
+        'node_modules/dev-trans': { version: '1.0.0', dev: true },
+      },
+    });
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 0, `expected clean scan, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'advisory').length, 0, 'dev-only transitive must not be reported');
+    const reqs = mock.log();
+    assert.strictEqual(reqs.includes('dev-trans'), false, `dev-only transitive must not be looked up:\n${reqs}`);
+    assert.strictEqual(reqs.includes('acme/dev-only'), false, `dev-only transitive repo must not be fetched:\n${reqs}`);
+  } finally { mock.stop(); }
+});
+
+test('advisory: GitHub rate-limit headers stop repo lookups and warn once', () => {
+  const mock = startMock({
+    advisories: { 'acme/mono': { status: 403, headers: { 'x-ratelimit-remaining': '0' } } },
+    registry: {},
+    osv: {},
+  });
+  try {
+    const p = path.join(tmp, 'advisory-ratelimit');
+    fs.mkdirSync(path.join(p, 'node_modules', 'lib-a'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'rl', version: '1.0.0', dependencies: { 'lib-a': '^1.0.0' } });
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { version: '1.0.0' }, 'node_modules/lib-a': { version: '1.0.0' } } });
+    writeJson(path.join(p, 'node_modules', 'lib-a', 'package.json'), { name: 'lib-a', version: '1.0.0', repository: 'acme/mono' });
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 0, `scan must complete (no findings), got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    assert.ok(!r.stderr.includes('error:'), `scan must not crash on rate limit: ${r.stderr.slice(0, 300)}`);
+    const warnings = r.stderr.split('\n').filter(l => l.includes('GitHub API rate limit reached'));
+    assert.strictEqual(warnings.length, 1, `expected exactly one rate-limit warning:\n${r.stderr}`);
+    assert.match(warnings[0], /skipping remaining \d+ unpinned repo lookups \(set GITHUB_TOKEN for 5000\/h\)/);
+    assert.ok(!/GitHub rate-limited \(403\) for/.test(r.stderr), 'header-signaled limit must not also log a per-repo warning');
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'advisory').length, 0, 'rate-limited repo contributes nothing');
+    assert.strictEqual(mock.log().split('\n').filter(x => x.startsWith('GET /repos/acme/mono/')).length, 1, 'rate-limited repo attempted once');
+  } finally { mock.stop(); }
+});
+
+test('advisory: two transitive packages in the same repo share one advisories fetch', () => {
+  const mock = startMock({
+    advisories: {
+      'acme/shared': [
+        {
+          ghsa_id: 'GHSA-shrd-0000-0001', severity: 'high', summary: 'shared repo advisory',
+          withdrawn_at: null, html_url: '',
+          vulnerabilities: [
+            { package: { ecosystem: 'npm', name: 't-one' }, vulnerable_version_range: '>= 1.0.0, < 1.1.0', patched_versions: '1.1.0' },
+            { package: { ecosystem: 'npm', name: 't-two' }, vulnerable_version_range: '>= 2.0.0, < 2.1.0', patched_versions: '2.1.0' },
+          ],
+        },
+      ],
+    },
+    registry: {
+      't-one': { repository: 'github:acme/shared' },
+      't-two': { repository: { type: 'git', url: 'git+https://github.com/acme/shared.git' } },
+    },
+    osv: {},
+  });
+  try {
+    const p = path.join(tmp, 'advisory-repo-dedupe');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'dedupe-demo', version: '1.0.0' });
+    writeJson(path.join(p, 'package-lock.json'), {
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'dedupe-demo', version: '1.0.0' },
+        'node_modules/t-one': { version: '1.0.0' },
+        'node_modules/t-two': { version: '2.0.1' },
+      },
+    });
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    assert.ok(adv.some(f => f.match === 't-one@1.0.0'), `t-one advisory missing: ${JSON.stringify(adv)}`);
+    assert.ok(adv.some(f => f.match === 't-two@2.0.1'), `t-two advisory missing: ${JSON.stringify(adv)}`);
+    assert.strictEqual(r.status, 1, 'high transitive advisory blocks default failOn');
+    const reqs = mock.log().split('\n').filter(Boolean);
+    assert.strictEqual(reqs.filter(x => x.startsWith('GET /repos/acme/shared/security-advisories')).length, 1,
+      `acme/shared should be fetched once for two packages:\n${mock.log()}`);
+    assert.ok(reqs.some(x => x.startsWith('GET /t-one/latest')), 't-one registry lookup missing');
+    assert.ok(reqs.some(x => x.startsWith('GET /t-two/latest')), 't-two registry lookup missing');
+  } finally { mock.stop(); }
+});
+
+test('advisory: unique repo lookups are capped at 300 with one warning', () => {
+  const mock = startMock({ advisories: {}, registry: {}, osv: {} });
+  try {
+    const p = path.join(tmp, 'advisory-cap');
+    const packages = { '': { name: 'cap-demo', version: '1.0.0' } };
+    const count = 305;
+    for (let i = 0; i < count; i++) {
+      const name = `pkg-${i}`;
+      packages[`node_modules/${name}`] = { version: '1.0.0' };
+      writeJson(path.join(p, 'node_modules', name, 'package.json'), { name, version: '1.0.0', repository: `acme/repo-${i}` });
+    }
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'cap-demo', version: '1.0.0' });
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages });
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 0, `expected clean scan, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    const capWarnings = r.stderr.split('\n').filter(l => l.includes('repo lookup cap reached'));
+    assert.strictEqual(capWarnings.length, 1, `expected exactly one cap warning:\n${r.stderr}`);
+    const repoReqs = mock.log().split('\n').filter(x => x.startsWith('GET /repos/'));
+    assert.strictEqual(repoReqs.length, 300, `expected 300 repo lookups, got ${repoReqs.length}`);
   } finally { mock.stop(); }
 });
 

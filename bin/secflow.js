@@ -318,12 +318,20 @@ function scanRegex(dir, cfg, findings) {
 // advisories published 2026-12-15, none of them reported by `npm audit --json`
 // or OSV /v1/query). Two zero-dependency, fetch-only sources close the gap:
 //   A. GET /repos/<owner>/<repo>/security-advisories — the authoritative
-//      same-day feed for each DIRECT dep's own repository.
+//      same-day feed for every DIRECT dep's own repository and every
+//      transitive non-dev package's repository (resolved via local
+//      node_modules or the npm registry; one call per unique repo).
 //   B. POST /v1/querybatch — OSV for ALL locked packages (transitive + dev).
+// Repo-advisory matches honour `patched_versions`: an installed version at or
+// after a listed fixed release is not flagged even when the advisory's
+// `vulnerable_version_range` is open-ended (`>= 16.0.0` + patched `16.3.?`).
 // Findings are deduped internally, against npm-audit's findings, and honour
 // cfg.ignoreVulns.
 
 const ADVISORY_TIMEOUT_MS = 8000;
+const REGISTRY_TIMEOUT_MS = 6000; // npm registry lookup (transitive repo resolution)
+const ADVISORY_CONCURRENCY = 6;   // bounded parallel lookups (registry + repo advisories)
+const MAX_REPO_LOOKUPS = 300;     // unique repo slugs queried per run (direct deps always included)
 const MAX_OSV_DETAIL_LOOKUPS = 250; // OSV querybatch returns ids only; cap hydrations
 
 // SECflow severities are critical|high|warning|info — same mapping npm audit gets.
@@ -632,7 +640,8 @@ function resolveInstalledVersion(dir, name, lockPackages) {
 }
 
 async function fetchJson(url, opts = {}) {
-  const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(ADVISORY_TIMEOUT_MS) });
+  const { timeoutMs = ADVISORY_TIMEOUT_MS, ...fetchOpts } = opts;
+  const res = await fetch(url, { ...fetchOpts, signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {
     const err = new Error(`HTTP ${res.status}`);
     err.status = res.status;
@@ -641,9 +650,13 @@ async function fetchJson(url, opts = {}) {
   return res.json();
 }
 
-// Repository slug for a direct dep: local node_modules/<name>/package.json →
-// `repository`, else `<registry>/<name>/latest` → `repository`.
-async function resolveRepoSlug(dir, name, registryCache) {
+// Repository slug for a package: local node_modules/<name>/package.json →
+// `repository`, else `<registry>/<name>/latest` → `repository`. Transitive
+// resolution uses a 6s registry timeout and ignores lookup errors silently
+// (`quiet`) so a big lockfile doesn't spam warnings.
+async function resolveRepoSlug(dir, name, registryCache, opts = {}) {
+  const quiet = opts.quiet === true;
+  const timeoutMs = opts.timeoutMs || ADVISORY_TIMEOUT_MS;
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', ...name.split('/'), 'package.json'), 'utf8'));
     const slug = normalizeRepoSlug(pkg && pkg.repository);
@@ -653,10 +666,10 @@ async function resolveRepoSlug(dir, name, registryCache) {
     const base = process.env.SECFLOW_NPM_REGISTRY || 'https://registry.npmjs.org';
     let slug = null;
     try {
-      const meta = await fetchJson(`${base}/${name}/latest`);
+      const meta = await fetchJson(`${base}/${name}/latest`, { timeoutMs });
       slug = normalizeRepoSlug(meta && meta.repository);
     } catch (e) {
-      log(`warn: advisory: npm registry lookup failed for ${name} (${(e && e.message) || e})`);
+      if (!quiet) log(`warn: advisory: npm registry lookup failed for ${name} (${(e && e.message) || e})`);
     }
     registryCache.set(name, slug);
   }
@@ -664,7 +677,10 @@ async function resolveRepoSlug(dir, name, registryCache) {
 }
 
 // Per-repo cache: each repository's advisory list is fetched once per run.
-function fetchRepoAdvisories(slug, cache) {
+// A 403/429 carrying GitHub rate-limit headers (`x-ratelimit-remaining: 0` or
+// `retry-after`) sets state.hit so the caller stops issuing further repo
+// lookups; a bare 403/429 keeps the historical per-repo warning and continues.
+function fetchRepoAdvisories(slug, cache, state) {
   if (cache.has(slug)) return cache.get(slug);
   const p = (async () => {
     const base = process.env.SECFLOW_GITHUB_API || 'https://api.github.com';
@@ -677,6 +693,12 @@ function fetchRepoAdvisories(slug, cache) {
         signal: AbortSignal.timeout(ADVISORY_TIMEOUT_MS),
       });
       if (res.status === 403 || res.status === 429) {
+        const remaining = res.headers.get('x-ratelimit-remaining');
+        const retryAfter = res.headers.get('retry-after');
+        if (remaining === '0' || retryAfter !== null) {
+          if (state) state.hit = true;
+          return [];
+        }
         log(`warn: advisory: GitHub rate-limited (${res.status}) for ${slug} — set GITHUB_TOKEN for higher limits`);
         return [];
       }
@@ -789,6 +811,166 @@ function advisoryAnchorId(ids) {
     || '';
 }
 
+// Advisory targets: direct deps first (dependencies + devDependencies +
+// optionalDependencies — the v0.5.0 behavior), then **transitive non-dev**
+// packages from package-lock `packages` entries (`dev !== true`, version
+// present, not the root "" entry, not a `link`). Dev-only transitive deps are
+// intentionally skipped: they are not shipped and rarely relevant. `seen`
+// keys on `name@version` so a direct dep is never repeated as transitive while
+// a nested copy at a different version stays covered.
+function advisoryTargets(dir, pkgJson, lockPackages) {
+  const targets = [];
+  const seen = new Set();
+  const add = (name, version, direct) => {
+    if (!name || !version) return;
+    const key = `${name}@${version}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push({ name, version, direct });
+  };
+  const directNames = new Set();
+  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const deps = pkgJson[section];
+    if (!deps || typeof deps !== 'object') continue;
+    for (const [name, spec] of Object.entries(deps)) {
+      if (directNames.has(name)) continue;
+      if (typeof spec === 'string' && /^(file|link|workspace):/i.test(spec)) continue; // local-only spec
+      directNames.add(name);
+      add(name, resolveInstalledVersion(dir, name, lockPackages), true);
+    }
+  }
+  for (const [key, entry] of Object.entries(lockPackages || {})) {
+    if (!key || !entry || typeof entry !== 'object') continue;
+    if (entry.dev === true || entry.link === true || !entry.version) continue;
+    const idx = key.lastIndexOf('node_modules/');
+    if (idx < 0) continue; // root "" entry and workspace paths are not registry packages
+    const name = entry.name || key.slice(idx + 'node_modules/'.length);
+    if (!name) continue;
+    add(name, entry.version, false);
+  }
+  return targets;
+}
+
+// GitHub repo advisories pair an often open-ended `vulnerable_version_range`
+// (e.g. `>= 16.0.0`) with the fixed releases in `patched_versions`
+// (`16.3.?`, `15.5.14, 16.1.7`, `>= 14.0.2`, `≤15.0.4 and ≥15.2.0`). Matching
+// only the range flags every later, already-patched release, so an installed
+// version at/after a listed patch is treated as not vulnerable.
+function patchedTokens(patched) {
+  return String(patched || '')
+    .replace(/≤/g, '<=').replace(/≥/g, '>=')
+    .replace(/\band\b/gi, ',')
+    .split(/[,\n;]|\|\|/)
+    .map(t => t.trim())
+    .filter(t => t && !/^(none|unpatched|n\/a)$/i.test(t));
+}
+
+// Is `version` cleared by a `patched_versions` (or `first_patched_version`)
+// string? Comparator tokens (`>= 14.0.2`) are tested as ranges; concrete fixed
+// releases (`16.5.2`, `16.3.?`, `15.0.7`) clear the installed version on the
+// same release line, and any major newer than every listed fix is patched too.
+function isPatchedVersion(version, patched) {
+  const installed = parseVersion(version);
+  if (!installed) return false;
+  const tokens = patchedTokens(patched);
+  if (!tokens.length) return false;
+  let maxPatchedMajor = null;
+  const floors = [];
+  for (const tok of tokens) {
+    if (/^(>=|<=|>|<|=|~|\^)/.test(tok)) {
+      if (satisfiesRange(version, tok)) return true;
+      continue;
+    }
+    if (/\s-\s/.test(tok)) { // hyphen range
+      if (satisfiesRange(version, tok)) return true;
+      continue;
+    }
+    const partial = parsePartialVersion(tok.replace(/^v/i, ''));
+    if (!partial || partial.major === null) continue;
+    floors.push(ver(partial.major, partial.minor === null ? 0 : partial.minor, partial.patch === null ? 0 : partial.patch, partial.pre));
+    if (maxPatchedMajor === null || partial.major > maxPatchedMajor) maxPatchedMajor = partial.major;
+  }
+  if (maxPatchedMajor !== null && installed.major > maxPatchedMajor) return true; // newer line than any listed fix
+  // Per-minor floor: a fix only clears versions on its own release line unless
+  // the installed version is below a later fix on the same major. A lower-minor
+  // fix (16.0.10) must not clear a still-vulnerable prerelease on a newer minor
+  // (16.1.0-canary.17 vs 16.1.0-canary.19).
+  const sameMajor = floors.filter(f => f.major === installed.major);
+  if (!sameMajor.length) return false; // no listed fix on this major → not cleared
+  const sameLine = sameMajor.filter(f => f.minor === installed.minor);
+  if (sameLine.length) return !sameLine.some(f => compareVersions(f, installed) > 0);
+  const higher = sameMajor.filter(f => f.minor > installed.minor);
+  return !higher.some(f => compareVersions(f, installed) > 0);
+}
+
+// GitHub repo advisories publish open-ended multi-line ranges as a chain of
+// lower bounds (`>= 13.3, >= 14, >=15, >=16`). `satisfiesRange` ANDs them into
+// `>= 16`, so older affected lines never match; the chain is really an OR over
+// release lines, i.e. the lowest lower bound. Ranges with an upper bound
+// (`<` / `<=`) or an OR group are already precise and left untouched.
+function normalizeRepoRange(range) {
+  const raw = typeof range === 'string' ? range.trim() : '';
+  if (!raw || raw.includes('<') || raw.includes('||')) return raw;
+  const tokens = raw.replace(/\band\b/gi, ' ').replace(/,/g, ' ').split(/\s+/).filter(Boolean);
+  if (!tokens.length) return raw;
+  const bounds = [];
+  for (let i = 0; i < tokens.length; i++) {
+    let tok = tokens[i].replace(/^=>/, '>=');
+    if (/^(>=|>)$/.test(tok)) {
+      if (i + 1 >= tokens.length) return raw;
+      tok += tokens[++i];
+    }
+    const m = /^(>=|>)(.+)$/.exec(tok);
+    if (!m) return raw; // not a pure lower-bound chain (^, ~, x-range, bare)
+    const v = parseVersion(m[2]);
+    if (!v) return raw;
+    bounds.push({ op: m[1], raw: m[2], v });
+  }
+  let lowest = bounds[0];
+  for (const b of bounds) {
+    const c = compareVersions(b.v, lowest.v);
+    if (c < 0 || (c === 0 && b.op === '>=' && lowest.op === '>')) lowest = b;
+  }
+  return `${lowest.op} ${lowest.raw}`;
+}
+
+// Match one repo's advisory feed against an installed package. Sibling
+// `vulnerabilities[]` entries of one advisory describe the same package's fix
+// set, so patched versions are consolidated across every matching entry before
+// deciding whether the installed version is cleared.
+function matchRepoAdvisories(advisories, name, version, emit) {
+  for (const adv of advisories) {
+    if (!adv || adv.withdrawn_at != null) continue;
+    const ids = advisoryIdsFromGithub(adv);
+    const ghsa = adv.ghsa_id || advisoryAnchorId(ids) || 'advisory';
+    const entries = (Array.isArray(adv.vulnerabilities) ? adv.vulnerabilities : [])
+      .filter(vuln => vuln && vuln.package && vuln.package.ecosystem === 'npm' && vuln.package.name === name);
+    if (!entries.length) continue;
+    const consolidatedPatched = entries
+      .map(vuln => vuln.patched_versions || vuln.first_patched_version || '')
+      .filter(Boolean)
+      .join(', ');
+    let hit = null;
+    for (const vuln of entries) {
+      if (!satisfiesRange(version, normalizeRepoRange(vuln.vulnerable_version_range))) continue;
+      if (isPatchedVersion(version, consolidatedPatched)) continue;
+      hit = vuln;
+      break;
+    }
+    if (!hit) continue;
+    emit({
+      anchor: advisoryAnchorId(ids) || ghsa,
+      ids,
+      name,
+      version,
+      severity: mapAdvisorySeverity(adv.severity),
+      ruleId: ghsa,
+      summary: adv.summary,
+      message: `GitHub advisory ${ghsa} (${String(adv.severity || 'unknown').toLowerCase()}) affects ${name}@${version} (${hit.vulnerable_version_range}); fixed in ${hit.patched_versions || hit.first_patched_version || 'none'}. ${adv.html_url || ''}`.trim(),
+    });
+  }
+}
+
 async function scanAdvisory(dir, cfg, findings) {
   if (!cfg.engines.advisory) return;
   if (!fs.existsSync(path.join(dir, 'package.json'))) return;
@@ -826,49 +1008,85 @@ async function scanAdvisory(dir, cfg, findings) {
     });
   };
 
-  // ---- Source A: GitHub repository security advisories (direct deps) ----
-  const direct = new Map();
-  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
-    const deps = pkgJson[section];
-    if (!deps || typeof deps !== 'object') continue;
-    for (const [name, spec] of Object.entries(deps)) {
-      if (direct.has(name)) continue;
-      if (typeof spec === 'string' && /^(file|link|workspace):/i.test(spec)) continue; // local-only spec
-      direct.set(name, spec);
-    }
-  }
+  // ---- Source A: GitHub repository security advisories (direct deps +
+  // transitive non-dev deps) ----
   const repoCache = new Map();
   const registryCache = new Map();
-  for (const name of direct.keys()) {
-    const version = resolveInstalledVersion(dir, name, lockPackages);
-    if (!version) continue; // not installed / unresolvable
-    const slug = await resolveRepoSlug(dir, name, registryCache);
-    if (!slug) continue; // not a GitHub repo (or unknown)
-    const advisories = await fetchRepoAdvisories(slug, repoCache);
-    for (const adv of advisories) {
-      if (!adv || adv.withdrawn_at != null) continue;
-      const ids = advisoryIdsFromGithub(adv);
-      const ghsa = adv.ghsa_id || advisoryAnchorId(ids) || 'advisory';
-      let hit = null;
-      for (const vuln of (Array.isArray(adv.vulnerabilities) ? adv.vulnerabilities : [])) {
-        const pkg = vuln && vuln.package;
-        if (!pkg || pkg.ecosystem !== 'npm' || pkg.name !== name) continue;
-        if (!satisfiesRange(version, vuln.vulnerable_version_range)) continue;
-        hit = vuln;
-        break;
-      }
-      if (!hit) continue;
-      emit({
-        anchor: advisoryAnchorId(ids) || ghsa,
-        ids,
-        name,
-        version,
-        severity: mapAdvisorySeverity(adv.severity),
-        ruleId: ghsa,
-        summary: adv.summary,
-        message: `GitHub advisory ${ghsa} (${String(adv.severity || 'unknown').toLowerCase()}) affects ${name}@${version} (${hit.vulnerable_version_range}); fixed in ${hit.patched_versions || hit.first_patched_version || 'none'}. ${adv.html_url || ''}`.trim(),
-      });
+  const targets = advisoryTargets(dir, pkgJson, lockPackages);
+  const slugSeen = new Set();
+  const repoSlugs = [];
+  const recordSlug = (slug, force) => {
+    if (!slug) return false;
+    if (slugSeen.has(slug)) return true;
+    if (!force && slugSeen.size >= MAX_REPO_LOOKUPS) return false;
+    slugSeen.add(slug);
+    repoSlugs.push(slug);
+    return true;
+  };
+
+  // Direct deps first — always resolved and always included (never capped).
+  for (const t of targets) {
+    if (!t.direct) continue;
+    const slug = await resolveRepoSlug(dir, t.name, registryCache);
+    t.slug = slug || null;
+    if (slug) recordSlug(slug, true);
+  }
+
+  // Transitive packages: bounded-concurrency repo resolution (local
+  // node_modules → npm registry, 6s timeout, errors ignored) and a hard cap on
+  // unique repos queried; anything beyond the cap is skipped with one warning.
+  const transitive = targets.filter(t => !t.direct);
+  let transNext = 0;
+  let capHit = false;
+  let capSkipped = 0;
+  const transWorker = async () => {
+    while (!capHit && slugSeen.size < MAX_REPO_LOOKUPS && transNext < transitive.length) {
+      const t = transitive[transNext++];
+      const slug = await resolveRepoSlug(dir, t.name, registryCache, { timeoutMs: REGISTRY_TIMEOUT_MS, quiet: true });
+      if (!slug) { t.slug = null; continue; }
+      if (recordSlug(slug)) t.slug = slug;
+      else { t.slug = null; capHit = true; capSkipped++; }
     }
+  };
+  if (transitive.length && slugSeen.size < MAX_REPO_LOOKUPS) {
+    const workers = Math.min(ADVISORY_CONCURRENCY, transitive.length);
+    await Promise.all(Array.from({ length: workers }, transWorker));
+  }
+  if (slugSeen.size >= MAX_REPO_LOOKUPS) {
+    const skipped = capSkipped + (transitive.length - transNext);
+    if (skipped > 0) {
+      log(`warn: advisory: repo lookup cap reached (${MAX_REPO_LOOKUPS} unique repos) — skipping remaining ${skipped} transitive package lookups`);
+    }
+  }
+
+  // One advisories fetch per unique repo, bounded concurrency. A GitHub
+  // rate-limit response stops further repo lookups (one warning); OSV below
+  // still runs and reports.
+  const repoAdvisories = new Map();
+  const rlState = { hit: false };
+  let repoNext = 0;
+  let repoStarted = 0;
+  const repoWorker = async () => {
+    while (!rlState.hit && repoNext < repoSlugs.length) {
+      const slug = repoSlugs[repoNext++];
+      repoStarted++;
+      repoAdvisories.set(slug, await fetchRepoAdvisories(slug, repoCache, rlState));
+    }
+  };
+  if (repoSlugs.length) {
+    const workers = Math.min(ADVISORY_CONCURRENCY, repoSlugs.length);
+    await Promise.all(Array.from({ length: workers }, repoWorker));
+  }
+  if (rlState.hit) {
+    const remaining = Math.max(repoSlugs.length - repoStarted, 0);
+    log(`warn: advisory: GitHub API rate limit reached; skipping remaining ${remaining} unpinned repo lookups (set GITHUB_TOKEN for 5000/h)`);
+  }
+
+  for (const t of targets) {
+    if (!t.slug) continue;
+    const advisories = repoAdvisories.get(t.slug);
+    if (!advisories || !advisories.length) continue;
+    matchRepoAdvisories(advisories, t.name, t.version, emit);
   }
 
   // ---- Source B: OSV batch for all locked packages (transitive + dev) ----
@@ -1341,4 +1559,7 @@ module.exports = {
   cvssV3BaseScore,
   osvSeverity,
   lockedPackages,
+  advisoryTargets,
+  isPatchedVersion,
+  normalizeRepoRange,
 };

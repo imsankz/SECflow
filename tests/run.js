@@ -1,0 +1,1079 @@
+#!/usr/bin/env node
+/**
+ * secflow smoke tests — no framework, plain node asserts.
+ * Run: node tests/run.js
+ */
+'use strict';
+
+const assert = require('node:assert');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const BIN = path.join(__dirname, '..', 'bin', 'secflow.js');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'secflow-test-'));
+
+// Git exports GIT_DIR / GIT_WORK_TREE to hooks, which makes `git init` in a
+// temp fixture operate on the repo being pushed instead of the fixture. Strip
+// them so the suite behaves the same from a shell and from inside a hook.
+function gitSafeEnv(base = process.env) {
+  const out = { ...base };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete out[k];
+  return out;
+}
+
+// Offline by default: the advisory engine talks to GitHub/OSV/the npm registry,
+// so every existing test runs with SECFLOW_NO_NETWORK=1 to stay deterministic.
+// Only the advisory tests opt in, by passing their own env pointing at mocks.
+function run(args, opts = {}) {
+  const { env, ...rest } = opts;
+  const fullEnv = gitSafeEnv({ ...process.env, SECFLOW_NO_NETWORK: '1', ...(env || {}) });
+  return spawnSync('node', [BIN, ...args], { encoding: 'utf8', ...rest, env: fullEnv });
+}
+
+function git(args, opts = {}) {
+  return spawnSync('git', args, { encoding: 'utf8', ...opts, env: gitSafeEnv() });
+}
+
+// Shim an executable on PATH. Used to fake `npm audit` output deterministically
+// (no network) and to assert the engine's npm-audit parsing/dedupe behavior.
+function shim(dir, name, contents) {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, contents);
+  fs.chmodSync(p, 0o755);
+  return p;
+}
+
+const FAKE_NPM_AUDIT_MULTI = JSON.stringify({
+  metadata: { vulnerabilities: { info: 0, low: 0, moderate: 2, high: 1, critical: 0, total: 3 } },
+  vulnerabilities: {
+    '@humanfs/node': { name: '@humanfs/node', severity: 'moderate', isDirect: false, range: '<0.16.8', fixAvailable: true, title: null, via: [{ title: 'humanfs: Recursive copy follows symlinked files and copies data from outside the source tree', severity: 'moderate' }] },
+    browserslist: { name: 'browserslist', severity: 'high', isDirect: false, range: '<=4.28.6', fixAvailable: true, title: null, via: [
+      { title: 'Browserslist: Unbounded memory growth (no cache eviction) via distinct query results, leading to eventual OOM', severity: 'high' },
+      { title: 'Browserslist: Uncaught crash / prototype write via untrusted browserslist-stats.json custom stats (normalizeStats)', severity: 'high' }
+    ] },
+    qs: { name: 'qs', severity: 'moderate', isDirect: false, range: '2.2.5 - 6.15.3', fixAvailable: true, title: null, via: [{ title: 'qs: Denial of Service via Attacker Controlled isBuffer', severity: 'moderate' }] }
+  }
+}, null, 2);
+
+let passed = 0, failed = 0;
+function test(name, fn) {
+  try { fn(); passed++; console.log(`✓ ${name}`); }
+  catch (e) { failed++; console.error(`✗ ${name}: ${e.message}`); }
+}
+
+// ---------- fixture: a fake project with a real-looking secret ----------
+const proj = path.join(tmp, 'demo');
+fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+fs.writeFileSync(path.join(proj, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: { lodash: '^4.17.20' } }));
+fs.writeFileSync(path.join(proj, 'src', 'config.js'), `module.exports = { apiKey: "sk_live_REPLACEME_51HxQb3Kc9XyZvWq8rT2mNp4Ld6JfGh0AbCdEf1234567890", url: "https://example.com" };\n`);
+fs.writeFileSync(path.join(proj, 'src', 'auth.js'), `const token = "ghp_REPLACEME_1234567890abcdefghijklmnopqrstuvwxyzABCDEFGH";\n`);
+fs.writeFileSync(path.join(proj, 'src', 'ok.js'), `export const greeting = "hello world";\n`);
+
+// ---------- regex engine ----------
+test('regex engine catches sk_live_ and ghp_ with file:line', () => {
+  const r = run(['scan', '--path', proj, '--skip', 'gitleaks,trivy,npm', '--json']);
+  const out = JSON.parse(r.stdout);
+  const secrets = out.findings.filter(f => f.engine === 'regex');
+  const sk = secrets.find(f => f.rule === 'stripe-live-secret');
+  const gh = secrets.find(f => f.rule === 'github-token');
+  assert.ok(sk, 'stripe secret not found');
+  assert.ok(gh, 'github token not found');
+  assert.strictEqual(sk.file, 'src/config.js');
+  assert.strictEqual(sk.severity, 'critical');
+  assert.ok(sk.match.startsWith('sk_live_'));
+  assert.ok(sk.match.includes('REPLACEME') || sk.match.includes('redacted') || sk.match.includes('…'));
+  assert.strictEqual(gh.line, 1);
+});
+
+test('regex engine ignores ok.js', () => {
+  const r = run(['scan', '--path', proj, '--skip', 'gitleaks,trivy,npm', '--json']);
+  const out = JSON.parse(r.stdout);
+  const ok = out.findings.find(f => f.file.includes('ok.js'));
+  assert.strictEqual(ok, undefined, 'ok.js should have no findings');
+});
+
+test('fail-on critical sets exit code 1', () => {
+  const r = run(['scan', '--path', proj, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1);
+});
+
+test('report.md generated with AI-ready section', () => {
+  const report = fs.readFileSync(path.join(proj, '.secflow', 'report.md'), 'utf8');
+  assert.ok(report.includes('# secflow report'));
+  assert.ok(report.includes('AI-ready fixes'));
+  assert.ok(report.includes('CI BLOCKED'));
+});
+
+// ---------- gitleaks engine (if installed) ----------
+let hasGitleaks = false;
+try { execFileSync('which', ['gitleaks'], { stdio: 'ignore' }); hasGitleaks = true; } catch {}
+
+if (hasGitleaks) {
+  test('gitleaks engine detects secret in committed fixture', () => {
+    // init git repo, commit the secret, scan
+    git(['init', '-q'], { cwd: proj });
+    git(['add', '-A'], { cwd: proj });
+    git(['-c', 'user.email=t@t.t', '-c', 'user.name=t', 'commit', '-qm', 'fixture'], { cwd: proj });
+    const r = run(['scan', '--path', proj, '--skip', 'trivy,npm,regex', '--json']);
+    const out = JSON.parse(r.stdout);
+    const g = out.findings.filter(f => f.engine === 'gitleaks');
+    assert.ok(g.length > 0, `gitleaks found nothing (${r.stderr.slice(0,200)})`);
+  });
+} else {
+  console.log('⚠ gitleaks not installed — skipping gitleaks engine test');
+}
+
+// ---------- ci mode ----------
+test('ci mode blocks on critical', () => {
+  const r = run(['ci', '--path', proj, '--skip', 'trivy,npm,regex']);
+  assert.strictEqual(r.status, 1);
+});
+
+test('init writes secflow.yml', () => {
+  const p2 = path.join(tmp, 'init-test');
+  fs.mkdirSync(p2, { recursive: true });
+  const r = run(['init', '--path', p2]);
+  assert.strictEqual(r.status, 0);
+  assert.ok(fs.existsSync(path.join(p2, 'secflow.yml')));
+});
+
+// ---------- config: customRegex from secflow.yml + --fail-on override ----------
+const cfgProj = path.join(tmp, 'cfg-test');
+fs.mkdirSync(path.join(cfgProj, 'src'), { recursive: true });
+fs.writeFileSync(path.join(cfgProj, 'secflow.yml'), [
+  'engines:',
+  '  gitleaks: false',
+  '  trivy: false',
+  '  npmAudit: false',
+  '  regex: true',
+  'failOn: critical, high',
+  'customRegex:',
+  "  acme-internal-token: { pattern: 'ACME_[A-Za-z0-9]{20,}', severity: warning }",
+  '',
+].join('\n'));
+fs.writeFileSync(path.join(cfgProj, 'src', 'client.js'), 'const t = "ACME_REPLACEME00000000000000000000";\n');
+
+test('customRegex rules from secflow.yml are parsed, matched, and tolerate default failOn', () => {
+  const r = run(['scan', '--path', cfgProj, '--json']);
+  assert.strictEqual(r.status, 0, `expected exit 0 (warning < default threshold), got ${r.status}`);
+  const out = JSON.parse(r.stdout);
+  const f = out.findings.find(x => x.rule === 'acme-internal-token');
+  assert.ok(f, 'custom rule from secflow.yml not matched');
+  assert.strictEqual(f.severity, 'warning');
+  assert.strictEqual(f.file, 'src/client.js');
+});
+
+test('--fail-on overrides secflow.yml failOn and blocks', () => {
+  const r = run(['scan', '--path', cfgProj, '--fail-on', 'warning']);
+  assert.strictEqual(r.status, 1, 'CLI --fail-on warning should exit 1');
+});
+
+test('install-hook writes executable pre-commit', () => {
+  git(['init', '-q'], { cwd: proj });
+  const r = run(['install-hook', '--path', proj]);
+  assert.strictEqual(r.status, 0);
+  const hook = path.join(proj, '.git', 'hooks', 'pre-commit');
+  assert.ok(fs.existsSync(hook));
+  const st = fs.statSync(hook);
+  assert.ok(st.mode & 0o100, 'hook not executable');
+});
+
+// ---------- regression: invalid custom pattern (P0-2) ----------
+const badProj = path.join(tmp, 'bad-pattern-test');
+fs.mkdirSync(path.join(badProj, 'src'), { recursive: true });
+fs.writeFileSync(path.join(badProj, 'secflow.yml'), [
+  'engines:',
+  '  gitleaks: false',
+  '  trivy: false',
+  '  npmAudit: false',
+  '  regex: true',
+  'failOn: critical, high',
+  'customRegex:',
+  "  broken-rule: { pattern: '[unclosed', severity: critical }",
+  "  good-rule: { pattern: 'GOOD_[A-Za-z0-9]+', severity: info }",
+  '',
+].join('\n'));
+fs.writeFileSync(path.join(badProj, 'src', 'a.js'), 'const t = "GOOD_REPLACEME_000";\n');
+
+test('invalid custom pattern warns and other rules still run (exit 0)', () => {
+  const r = run(['scan', '--path', badProj, '--json']);
+  assert.strictEqual(r.status, 0, `expected exit 0, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+  assert.ok(/invalid pattern/.test(r.stderr), `stderr missing 'invalid pattern' warning: ${r.stderr.slice(0, 300)}`);
+  const out = JSON.parse(r.stdout);
+  assert.ok(out.findings.find(f => f.rule === 'good-rule'), 'valid rule after invalid one should still match');
+});
+
+// ---------- regression: zero-width custom pattern (P0-1) ----------
+const zeroProj = path.join(tmp, 'zero-width-test');
+fs.mkdirSync(path.join(zeroProj, 'src'), { recursive: true });
+fs.writeFileSync(path.join(zeroProj, 'secflow.yml'), [
+  'engines:',
+  '  gitleaks: false',
+  '  trivy: false',
+  '  npmAudit: false',
+  '  regex: true',
+  'failOn: critical, high',
+  'customRegex:',
+  "  zero-rule: { pattern: '(?:a+)?', severity: info }",
+  '',
+].join('\n'));
+fs.writeFileSync(path.join(zeroProj, 'src', 'a.js'), 'aaa\n');
+
+test('zero-width pattern terminates (no infinite loop)', () => {
+  const r = run(['scan', '--path', zeroProj, '--json'], { timeout: 10000 });
+  assert.notStrictEqual(r.status, null, 'scan was killed — zero-width pattern hung');
+  assert.ok(r.error === undefined || r.error.code !== 'ETIMEDOUT', 'scan timed out on zero-width pattern');
+  assert.strictEqual(r.status, 0, `expected exit 0, got ${r.status}`);
+});
+
+// ---------- regression: ci runs full pipeline when gitleaks skipped (P0-3) ----------
+const ciProj = path.join(tmp, 'ci-test');
+fs.mkdirSync(path.join(ciProj, 'src'), { recursive: true });
+fs.writeFileSync(path.join(ciProj, 'src', 'auth.js'), 'const token = "ghp_REPLACEME_1234567890abcdefghijklmnopqrstuvwxyzABCDEFGH";\n');
+
+test('ci --skip gitleaks,trivy,npm still scans regex and blocks', () => {
+  const r = run(['ci', '--path', ciProj, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1, `expected exit 1, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+  assert.ok(r.stdout.startsWith('secflow ci:'), `ci summary line missing: ${r.stdout.slice(0, 200)}`);
+  assert.ok(r.stdout.includes('BLOCKED'), 'ci should report BLOCKED');
+  assert.ok(fs.existsSync(path.join(ciProj, '.secflow', 'report.md')), 'report.md should exist');
+});
+
+// ---------- regression: bare --skip flag (P0-4) ----------
+test('bare --skip does not crash', () => {
+  const r = run(['scan', '--path', cfgProj, '--skip']);
+  assert.ok(r.status === 0 || r.status === 1, `expected exit 0/1, got ${r.status}`);
+  assert.ok(!r.stderr.includes('TypeError'), `TypeError leaked: ${r.stderr.slice(0, 300)}`);
+});
+
+// ---------- regression: --version (P2-12) ----------
+test('--version prints secflow v', () => {
+  const r = run(['--version']);
+  assert.strictEqual(r.status, 0);
+  assert.match(r.stdout, /^secflow v\d+\.\d+\.\d+/);
+});
+
+// ---------- regression: --json must still block (exit 1) ----------
+test('scan --json exits 1 when blocked and stdout stays valid JSON', () => {
+  const r = run(['scan', '--path', proj, '--skip', 'gitleaks,trivy,npm', '--json']);
+  assert.strictEqual(r.status, 1, `expected exit 1 with blocked findings, got ${r.status}`);
+  const out = JSON.parse(r.stdout);
+  assert.ok(out.findings.length > 0, 'expected findings in JSON');
+});
+
+// ---------- regression: inline comments / quoted scalars in secflow.yml ----------
+const commentProj = path.join(tmp, 'comment-config-test');
+fs.mkdirSync(path.join(commentProj, 'src'), { recursive: true });
+fs.writeFileSync(path.join(commentProj, 'secflow.yml'), [
+  'engines:',
+  '  gitleaks: false   # skip engine',
+  '  trivy: false      # skip engine',
+  '  npmAudit: false   # skip engine',
+  '  regex: true       # keep this on',
+  'failOn: "critical, high"  # quoted scalar',
+  'customRegex:',
+  "  commented-rule: { pattern: 'COMMENTED_[A-Za-z0-9]+', severity: warning } # note",
+  '',
+].join('\n'));
+fs.writeFileSync(path.join(commentProj, 'src', 'a.js'), 'const t = "COMMENTED_REPLACEME_000";\n');
+
+test('trailing inline comments do not disable engines or break quoted scalars', () => {
+  const r = run(['scan', '--path', commentProj, '--json']);
+  assert.strictEqual(r.status, 0, `expected exit 0, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+  const out = JSON.parse(r.stdout);
+  const f = out.findings.find(x => x.rule === 'commented-rule');
+  assert.ok(f, 'custom rule with trailing comment should still match (regex engine stayed on)');
+});
+
+// ---------- regression: install-hook backs up foreign hook ----------
+test('install-hook backs up a foreign pre-commit, idempotent on its own', () => {
+  const p3 = path.join(tmp, 'hook-test');
+  fs.mkdirSync(path.join(p3, '.git', 'hooks'), { recursive: true });
+  const hook = path.join(p3, '.git', 'hooks', 'pre-commit');
+  fs.writeFileSync(hook, '#!/bin/sh\nexit 0 # not secflow\n');
+  let r = run(['install-hook', '--path', p3]);
+  assert.strictEqual(r.status, 0);
+  assert.ok(fs.existsSync(hook + '.secflow-bak'), 'foreign hook should be backed up');
+  assert.ok(fs.readFileSync(hook, 'utf8').includes('secflow pre-commit'), 'hook should be replaced by secflow hook');
+  r = run(['install-hook', '--path', p3]); // re-run on secflow's own hook: idempotent, no second backup churn
+  assert.strictEqual(r.status, 0);
+  assert.ok(fs.readFileSync(hook, 'utf8').includes('secflow pre-commit'));
+});
+
+// ---------- regression: report before any scan exits 2 (documented contract) ----------
+test('report with no prior scan exits 2', () => {
+  const p4 = path.join(tmp, 'no-report-test');
+  fs.mkdirSync(p4, { recursive: true });
+  const r = run(['report', '--path', p4]);
+  assert.strictEqual(r.status, 2);
+});
+
+// ---------- supabase-key rule: HS256 header form ----------
+test('supabase-key matches HS256-header anon key', () => {
+  const p5 = path.join(tmp, 'supabase-test');
+  fs.mkdirSync(path.join(p5, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(p5, 'src', 'client.js'),
+    'const key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.REPLACEMEREPLACEMEREPLACEME.REPLACEMEREPLACEME";\n');
+  const r = run(['scan', '--path', p5, '--skip', 'gitleaks,trivy,npm', '--json']);
+  const out = JSON.parse(r.stdout);
+  const sb = out.findings.find(f => f.rule === 'supabase-key');
+  assert.ok(sb, 'HS256-header supabase key should match supabase-key rule');
+  assert.strictEqual(sb.severity, 'high');
+  assert.strictEqual(sb.file, 'src/client.js');
+  assert.strictEqual(sb.line, 1);
+});
+
+// ---------- regression: npm audit multi-vuln dedupe collapse (P1) ----------
+test('npm audit reports EVERY vuln (no dedupe collapse), high blocks CI', () => {
+  const dir = path.join(tmp, 'npm-multi-vuln');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  shim(binDir, 'npm', `#!/bin/sh\ncat >&2 <<'EOF'\n[secflow] fake npm\nEOF\necho '${FAKE_NPM_AUDIT_MULTI.replace(/'/g, "'\\''")}'\nexit 1\n`);
+  const env = { ...gitSafeEnv(), SECFLOW_NO_NETWORK: '1', PATH: `${binDir}:${process.env.PATH}` };
+  const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy,regex', '--json'], { encoding: 'utf8', env });
+  const out = JSON.parse(r.stdout);
+  const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+  // Every distinct vulnerable package must survive dedupe (bug: all shared one rule → collapsed to 1)
+  assert.strictEqual(npmFindings.length, 3, `expected 3 npm-audit findings, got ${npmFindings.length}: ${JSON.stringify(npmFindings.map(f => f.match))}`);
+  const sev = npmFindings.map(f => f.severity).sort();
+  assert.deepStrictEqual(sev, ['high', 'warning', 'warning'], `expected severities [high, warning, warning], got ${JSON.stringify(sev)}`);
+  const bl = npmFindings.find(f => f.match.startsWith('browserslist'));
+  assert.ok(bl, 'browserslist (high) must be present');
+  assert.ok(bl.rule.startsWith('Browserslist:'), `browserslist rule should carry advisory title, got: ${bl.rule}`);
+  assert.deepStrictEqual(out.blocked, ['high'], 'high-severity npm vuln must block CI');
+});
+
+// ---------- ignoreVulns: suppress an advisory and its transitive chain ----------
+// Mirrors the real-world case: one root advisory (braces) propagating up
+// micromatch -> fast-glob -> eslint-config-next as string via-references.
+const FAKE_NPM_AUDIT_CHAIN = JSON.stringify({
+  metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 6, critical: 0, total: 6 } },
+  vulnerabilities: {
+    braces: { name: 'braces', severity: 'high', isDirect: false, range: '*', fixAvailable: false, title: null, via: [
+      { title: 'braces: stack-exhaustion DoS through deeply nested patterns', severity: 'high', url: 'https://github.com/advisories/GHSA-vfj7-8cjw-test' }
+    ] },
+    micromatch: { name: 'micromatch', severity: 'high', isDirect: false, range: '>=0.2.0', fixAvailable: false, title: null, via: ['braces'] },
+    'fast-glob': { name: 'fast-glob', severity: 'high', isDirect: false, range: '*', fixAvailable: false, title: null, via: ['micromatch'] },
+    'eslint-config-next': { name: 'eslint-config-next', severity: 'high', isDirect: true, range: '>=14.3.0-canary.0', fixAvailable: false, title: null, via: ['fast-glob'] },
+    // mixed via: one ignored advisory + one real one -> must stay visible
+    'pkg-mixed': { name: 'pkg-mixed', severity: 'high', isDirect: false, range: '*', fixAvailable: false, title: null, via: [
+      { title: 'ignored advisory', severity: 'high', url: 'https://github.com/advisories/GHSA-vfj7-8cjw-test' },
+      { title: 'real advisory stays', severity: 'high', url: 'https://github.com/advisories/GHSA-real-0000-test' }
+    ] },
+    // unrelated advisory not in ignoreVulns -> must stay visible
+    qs: { name: 'qs', severity: 'high', isDirect: false, range: '2.2.5 - 6.15.3', fixAvailable: true, title: null, via: [
+      { title: 'qs: Denial of Service via Attacker Controlled isBuffer', severity: 'high', url: 'https://github.com/advisories/GHSA-qs-0000-test' }
+    ] }
+  }
+}, null, 2);
+
+test('ignoreVulns suppresses the listed advisory and its transitive chain, mixed via stays', () => {
+  const dir = path.join(tmp, 'npm-ignore-vulns');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  fs.writeFileSync(path.join(dir, 'secflow.yml'), [
+    'engines:',
+    '  gitleaks: false',
+    '  trivy: false',
+    '  npmAudit: true',
+    '  regex: false',
+    'failOn: critical, high',
+    'ignoreVulns: GHSA-vfj7-8cjw-test',
+    '',
+  ].join('\n'));
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  shim(binDir, 'npm', `#!/bin/sh\necho '${FAKE_NPM_AUDIT_CHAIN.replace(/'/g, "'\\''")}'\nexit 1\n`);
+  const env = { ...gitSafeEnv(), SECFLOW_NO_NETWORK: '1', PATH: `${binDir}:${process.env.PATH}` };
+  const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy', '--json'], { encoding: 'utf8', env });
+  const out = JSON.parse(r.stdout);
+  const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+  const matches = npmFindings.map(f => f.match).sort();
+  // braces chain (braces, micromatch, fast-glob, eslint-config-next) suppressed;
+  // pkg-mixed (partial ignore) and qs (unlisted) must survive
+  assert.strictEqual(npmFindings.length, 2, `expected 2 npm-audit findings, got ${npmFindings.length}: ${JSON.stringify(matches)}`);
+  assert.ok(matches.some(m => m.startsWith('pkg-mixed')), 'mixed-via entry must stay visible');
+  assert.ok(matches.some(m => m.startsWith('qs@')), 'unlisted advisory must stay visible');
+  assert.deepStrictEqual(out.blocked, ['high'], 'surviving highs must still block CI');
+});
+
+test('ignoreVulns unknown advisory suppresses nothing', () => {
+  const dir = path.join(tmp, 'npm-ignore-unknown');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: {} }));
+  fs.writeFileSync(path.join(dir, 'secflow.yml'), 'engines:\n  gitleaks: false\n  trivy: false\n  npmAudit: true\n  regex: false\nignoreVulns: GHSA-nope-0000-none\n');
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  shim(binDir, 'npm', `#!/bin/sh\necho '${FAKE_NPM_AUDIT_CHAIN.replace(/'/g, "'\\''")}'\nexit 1\n`);
+  const env = { ...gitSafeEnv(), SECFLOW_NO_NETWORK: '1', PATH: `${binDir}:${process.env.PATH}` };
+  const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy', '--json'], { encoding: 'utf8', env });
+  const out = JSON.parse(r.stdout);
+  const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+  assert.strictEqual(npmFindings.length, 6, `expected all 6 findings without matching ignore, got ${npmFindings.length}`);
+});
+
+// ---------- verify: re-attack comparison ----------
+test('verify: no prior report exits 2', () => {
+  const p6 = path.join(tmp, 'verify-noreport');
+  fs.mkdirSync(p6, { recursive: true });
+  const r = run(['verify', '--path', p6]);
+  assert.strictEqual(r.status, 2);
+});
+
+test('verify: detects new regressions and fixed findings', () => {
+  const p7 = path.join(tmp, 'verify-regression');
+  fs.mkdirSync(path.join(p7, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(p7, 'package.json'), JSON.stringify({ name: 'v', version: '1.0.0', dependencies: {} }));
+  // First scan: has a secret (TEST-only format, matches sk_live_[A-Za-z0-9_]{24,})
+  fs.writeFileSync(path.join(p7, 'src', 'config.js'), 'const key = "sk_live_TEST_0000000000000000000000000000";\n');
+  let r = run(['scan', '--path', p7, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1);
+  // Second scan: same secret + new one
+  fs.writeFileSync(path.join(p7, 'src', 'config.js'), 'const key = "sk_live_TEST_0000000000000000000000000000";\n');
+  fs.writeFileSync(path.join(p7, 'src', 'new.js'), 'const token = "ghp_TEST_000000000000000000000000000000000000";\n');
+  r = run(['scan', '--path', p7, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1);
+  // Verify: should detect 1 new regression
+  r = run(['verify', '--path', p7, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1);
+  const verifyReport = JSON.parse(fs.readFileSync(path.join(p7, '.secflow', 'verify.json'), 'utf8'));
+  assert.strictEqual(verifyReport.summary.new_regressions, 1);
+  assert.strictEqual(verifyReport.summary.still_present, 1);
+  assert.ok(verifyReport.new_regressions, 'verify.json should have new_regressions array');
+  assert.ok(fs.existsSync(path.join(p7, '.secflow', 'verify.md')), 'verify.md should be written');
+});
+
+test('verify: reports fixed findings', () => {
+  const p8 = path.join(tmp, 'verify-fixed');
+  fs.mkdirSync(path.join(p8, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(p8, 'package.json'), JSON.stringify({ name: 'v', version: '1.0.0', dependencies: {} }));
+  // First scan: has secrets
+  fs.writeFileSync(path.join(p8, 'src', 'a.js'), 'const key = "sk_live_TEST_0000000000000000000000000000";\n');
+  fs.writeFileSync(path.join(p8, 'src', 'b.js'), 'const token = "ghp_TEST_000000000000000000000000000000000000";\n');
+  let r = run(['scan', '--path', p8, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1);
+  // Fix: remove secrets
+  fs.writeFileSync(path.join(p8, 'src', 'a.js'), 'const key = process.env.KEY;\n');
+  fs.writeFileSync(path.join(p8, 'src', 'b.js'), 'const token = process.env.TOKEN;\n');
+  r = run(['scan', '--path', p8, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 0);
+  // Verify: should report fixed findings
+  r = run(['verify', '--path', p8, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 0);
+  const verifyReport = JSON.parse(fs.readFileSync(path.join(p8, '.secflow', 'verify.json'), 'utf8'));
+  assert.strictEqual(verifyReport.summary.new_regressions, 0);
+  assert.strictEqual(verifyReport.summary.fixed, 2);
+});
+
+// ---------- baseline: snapshot accepted findings ----------
+test('baseline: no prior report exits 2', () => {
+  const p9 = path.join(tmp, 'baseline-noreport');
+  fs.mkdirSync(p9, { recursive: true });
+  const r = run(['baseline', '--path', p9]);
+  assert.strictEqual(r.status, 2);
+});
+
+test('baseline: saves snapshot and scan --baseline subtracts it', () => {
+  const p10 = path.join(tmp, 'baseline-subtract');
+  fs.mkdirSync(path.join(p10, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(p10, 'package.json'), JSON.stringify({ name: 'b', version: '1.0.0', dependencies: {} }));
+  fs.writeFileSync(path.join(p10, 'src', 'config.js'), 'const key = "sk_live_TEST_0000000000000000000000000000";\n');
+  let r = run(['scan', '--path', p10, '--skip', 'gitleaks,trivy,npm']);
+  assert.strictEqual(r.status, 1);
+  // Save baseline
+  r = run(['baseline', '--path', p10]);
+  assert.strictEqual(r.status, 0);
+  const baseline = JSON.parse(fs.readFileSync(path.join(p10, '.secflow', 'baseline.json'), 'utf8'));
+  assert.strictEqual(baseline.total_accepted, 1);
+  assert.ok(baseline.commit, 'baseline should have commit info');
+  // Scan with --baseline: should show 0 new findings
+  r = run(['scan', '--path', p10, '--skip', 'gitleaks,trivy,npm', '--baseline']);
+  assert.strictEqual(r.status, 0);
+  // Clear baseline
+  r = run(['baseline', '--path', p10, '--clear']);
+  assert.strictEqual(r.status, 0);
+  assert.ok(!fs.existsSync(path.join(p10, '.secflow', 'baseline.json')), 'baseline file should be removed');
+});
+
+// ==========================================================================
+// advisory engine — GitHub repository advisories + OSV (mock HTTP server)
+// ==========================================================================
+
+const secflow = require(BIN);
+
+// The mock server is spawned as a child process (spawnSync blocks this process's
+// event loop, so an in-process server could never answer the CLI). It writes
+// its ephemeral port to a file the parent polls for.
+const MOCK_SERVER_SRC = String.raw`
+const fs = require('node:fs');
+const http = require('node:http');
+const cfg = JSON.parse(fs.readFileSync(process.env.MOCK_CONFIG, 'utf8'));
+const logPath = process.env.MOCK_LOG;
+function send(res, status, obj) {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+const server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => { body += c; });
+  req.on('end', () => {
+    if (logPath) fs.appendFileSync(logPath, req.method + ' ' + req.url + ' auth=' + (req.headers.authorization ? 'yes' : 'no') + '\n');
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const m = url.pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/security-advisories$/);
+    if (m) {
+      const entry = (cfg.advisories || {})[m[1] + '/' + m[2]];
+      if (entry && entry.status) return send(res, entry.status, { message: 'mock error' });
+      return send(res, 200, entry || []);
+    }
+    if (url.pathname === '/v1/querybatch' && req.method === 'POST') {
+      let parsed = {};
+      try { parsed = JSON.parse(body || '{}'); } catch (e) {}
+      const queries = Array.isArray(parsed.queries) ? parsed.queries : [];
+      const results = queries.map((q) => {
+        const key = q.package.name + '@' + (q.version || '');
+        return { vulns: (cfg.osv || {})[key] || [] };
+      });
+      return send(res, 200, { results });
+    }
+    const vm = url.pathname.match(/^\/v1\/vulns\/(.+)$/);
+    if (vm) {
+      const v = (cfg.vulns || {})[decodeURIComponent(vm[1])];
+      return v ? send(res, 200, v) : send(res, 404, { message: 'not found' });
+    }
+    const lm = url.pathname.match(/^\/(.+)\/latest$/);
+    if (lm) {
+      const meta = (cfg.registry || {})[decodeURIComponent(lm[1])];
+      return meta ? send(res, 200, meta) : send(res, 404, { message: 'not found' });
+    }
+    send(res, 404, { message: 'no route' });
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(process.env.MOCK_PORT_FILE, String(server.address().port));
+});
+`;
+
+function startMock(config) {
+  const dir = fs.mkdtempSync(path.join(tmp, 'mock-'));
+  const cfgPath = path.join(dir, 'config.json');
+  const logPath = path.join(dir, 'requests.log');
+  const portFile = path.join(dir, 'port.txt');
+  const scriptPath = path.join(dir, 'server.js');
+  fs.writeFileSync(cfgPath, JSON.stringify(config));
+  fs.writeFileSync(scriptPath, MOCK_SERVER_SRC);
+  const child = spawn('node', [scriptPath], {
+    env: { ...process.env, MOCK_CONFIG: cfgPath, MOCK_LOG: logPath, MOCK_PORT_FILE: portFile },
+    stdio: 'ignore',
+  });
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 8000;
+  while (!fs.existsSync(portFile) && Date.now() < deadline) Atomics.wait(sleeper, 0, 0, 50);
+  const port = fs.existsSync(portFile) ? Number(fs.readFileSync(portFile, 'utf8').trim()) : NaN;
+  if (!port) {
+    try { child.kill(); } catch {}
+    throw new Error('mock advisory server did not start');
+  }
+  const base = `http://127.0.0.1:${port}`;
+  return {
+    base,
+    // mock endpoints + explicit empty tokens/offline overrides
+    env: {
+      SECFLOW_NO_NETWORK: '',
+      SECFLOW_GITHUB_API: base,
+      SECFLOW_OSV_API: base,
+      SECFLOW_NPM_REGISTRY: base,
+      GITHUB_TOKEN: '',
+      GH_TOKEN: '',
+    },
+    log: () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''),
+    stop: () => { try { child.kill(); } catch {} },
+  };
+}
+
+const ADVISORY_YML = [
+  'engines:',
+  '  gitleaks: false',
+  '  trivy: false',
+  '  npmAudit: false',
+  '  advisory: true',
+  '  regex: false',
+  'failOn: critical, high',
+  '',
+].join('\n');
+
+const MOCK_ADV_CONFIG = {
+  advisories: {
+    'acme/mono': [
+      {
+        ghsa_id: 'GHSA-aaaa-1111-aaaa', cve_id: 'CVE-2026-1111', severity: 'high',
+        summary: 'lib-a: range boundary advisory',
+        html_url: 'https://github.com/acme/mono/security/advisories/GHSA-aaaa-1111-aaaa',
+        withdrawn_at: null, identifiers: [{ type: 'GHSA', value: 'GHSA-aaaa-1111-aaaa' }],
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0, < 1.2.0', first_patched_version: '1.2.0' },
+        ],
+      },
+      {
+        ghsa_id: 'GHSA-with-drawn-0001', severity: 'critical', summary: 'withdrawn advisory',
+        withdrawn_at: '2026-01-01T00:00:00Z', html_url: '',
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0', first_patched_version: null },
+        ],
+      },
+      {
+        ghsa_id: 'GHSA-other-pkg-0001', severity: 'critical', summary: 'different package', withdrawn_at: null,
+        html_url: '',
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'lib-z' }, vulnerable_version_range: '*', first_patched_version: null },
+          { package: { ecosystem: 'pypi', name: 'lib-a' }, vulnerable_version_range: '*', first_patched_version: null },
+        ],
+      },
+    ],
+    'acme/scoped': [
+      {
+        ghsa_id: 'GHSA-cccc-2222-cccc', cve_id: 'CVE-2026-2222', severity: 'critical',
+        summary: 'scoped critical advisory', withdrawn_at: null,
+        html_url: 'https://github.com/acme/scoped/security/advisories/GHSA-cccc-2222-cccc',
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: '@acme/scoped' }, vulnerable_version_range: '>= 2.0.0, < 2.5.0', first_patched_version: '2.5.0' },
+        ],
+      },
+    ],
+    'acme/dev-lib': [
+      {
+        ghsa_id: 'GHSA-dddd-3333-dddd', severity: 'medium', summary: 'dev dep hyphen range', withdrawn_at: null,
+        html_url: 'https://github.com/acme/dev-lib/security/advisories/GHSA-dddd-3333-dddd',
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'dev-lib' }, vulnerable_version_range: '0.5.0 - 0.5.1', first_patched_version: '0.5.2' },
+        ],
+      },
+    ],
+  },
+  registry: {
+    '@acme/scoped': { repository: { type: 'git', url: 'git@github.com:acme/scoped.git' } },
+    'dev-lib': { repository: 'github:acme/dev-lib' },
+  },
+  osv: {
+    'nested-lib@0.9.0': [
+      {
+        id: 'GHSA-osv9-9999-zzzz', summary: 'nested-lib OSV advisory', aliases: ['CVE-2026-99999'],
+        database_specific: { severity: 'HIGH' },
+        affected: [{ package: { ecosystem: 'npm', name: 'nested-lib' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.9.2' }] }] }],
+      },
+    ],
+    'lib-a@1.0.0': [
+      {
+        id: 'GHSA-aaaa-1111-aaaa', summary: 'lib-a: range boundary advisory', aliases: ['CVE-2026-1111'],
+        database_specific: { severity: 'HIGH' },
+        affected: [{ package: { ecosystem: 'npm', name: 'lib-a' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '1.0.0' }, { fixed: '1.2.0' }] }] }],
+      },
+    ],
+    'dev-lib@0.5.1': [
+      {
+        id: 'CVE-2026-5555', summary: 'dev-lib cvss-only advisory',
+        severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
+        affected: [{ package: { ecosystem: 'npm', name: 'dev-lib' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.5.2' }] }] }],
+      },
+    ],
+    'hydrate-lib@3.1.4': [
+      { id: 'GHSA-hydr-aaaa-bbbb', modified: '2026-12-20T00:00:00Z' }, // id only → needs /v1/vulns/<id>
+    ],
+  },
+  vulns: {
+    'GHSA-hydr-aaaa-bbbb': {
+      id: 'GHSA-hydr-aaaa-bbbb', summary: 'hydrated advisory', aliases: ['CVE-2026-7777'],
+      database_specific: { severity: 'CRITICAL' },
+      affected: [{ package: { ecosystem: 'npm', name: 'hydrate-lib' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '3.1.5' }] }] }],
+    },
+  },
+};
+
+function writeJson(p, obj) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(obj, null, 2));
+}
+
+// Project fixture: direct deps (incl. a devDependency, a scoped dep resolved via
+// the npm registry and a `file:` spec) + lockfile with nested transitive deps.
+const advProj = path.join(tmp, 'advisory-basic');
+fs.mkdirSync(advProj, { recursive: true });
+fs.writeFileSync(path.join(advProj, 'secflow.yml'), ADVISORY_YML);
+writeJson(path.join(advProj, 'package.json'), {
+  name: 'adv-demo', version: '1.0.0',
+  dependencies: { 'lib-a': '^1.0.0', 'lib-b': '^1.2.0', '@acme/scoped': '^2.0.0', 'linked-lib': 'file:../linked-lib' },
+  devDependencies: { 'dev-lib': '^0.5.0' },
+});
+writeJson(path.join(advProj, 'package-lock.json'), {
+  name: 'adv-demo', lockfileVersion: 3,
+  packages: {
+    '': { name: 'adv-demo', version: '1.0.0' },
+    'node_modules/lib-a': { version: '1.0.0' },
+    'node_modules/lib-b': { version: '1.2.0' },
+    'node_modules/@acme/scoped': { version: '2.1.0' },
+    'node_modules/dev-lib': { version: '0.5.1', dev: true },
+    'node_modules/dev-lib/node_modules/nested-lib': { version: '0.9.0', dev: true },
+    'node_modules/hydrate-lib': { version: '3.1.4' },
+    'node_modules/linked-lib': { version: '1.0.0', link: true },
+  },
+});
+writeJson(path.join(advProj, 'node_modules/lib-a/package.json'), { name: 'lib-a', version: '1.0.0', repository: { type: 'git', url: 'git+https://github.com/acme/mono.git' } });
+writeJson(path.join(advProj, 'node_modules/lib-b/package.json'), { name: 'lib-b', version: '1.2.0', repository: 'https://github.com/acme/mono' });
+
+// ---------- advisory engine: unit-level (exported helpers) ----------
+
+test('semver: comparator boundaries (16.4.6 vs >= 16.0.0, < 16.5.2)', () => {
+  assert.strictEqual(secflow.satisfiesRange('16.4.6', '>= 16.0.0, < 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.5.2', '>= 16.0.0, < 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.0.0', '>= 16.0.0, < 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('15.5.99', '>= 16.0.0, < 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.2', '< 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.1', '< 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0', '>= 1.0.0, < 1.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.2.0', '>= 1.0.0, < 1.2.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.1.9', '>= 1.0.0, < 1.2.0'), true);
+  // the range GitHub actually publishes for the 8 next.js advisories
+  assert.strictEqual(secflow.satisfiesRange('16.4.6', '>= 16.0.0, <= 16.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.5.1', '>= 16.0.0, <= 16.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.5.2', '>= 16.0.0, <= 16.5.1'), false);
+  // whitespace AND (no comma), space-separated operators, `and`, `=>` typo, `v` prefix
+  assert.strictEqual(secflow.satisfiesRange('16.4.0', '>= 16.0.0 < 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.6.0', '>= 16.0.0 < 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.4.0', '> 16.0.0 <= 16.4.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.0.0', '> 16.0.0 <= 16.4.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('15.1.0', '>15.0.4 and <15.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('11.1.4', '=> 11.1.4 < 12.3.5'), true);
+  assert.strictEqual(secflow.satisfiesRange('12.2.0', '>= v12.2.0 < 15.5.16'), true);
+});
+
+test('semver: OR, tilde, caret, x-ranges and hyphen ranges', () => {
+  const or = '>= 16.0.0, <= 16.5.1 || >= 15.5.0, <= 15.5.29';
+  assert.strictEqual(secflow.satisfiesRange('16.4.6', or), true);
+  assert.strictEqual(secflow.satisfiesRange('15.5.29', or), true);
+  assert.strictEqual(secflow.satisfiesRange('14.0.0', or), false);
+  assert.strictEqual(secflow.satisfiesRange('1.2.3', '~1.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.2.9', '~1.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.3.0', '~1.2.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.9.0', '^1.2.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('2.0.0', '^1.2.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('0.2.9', '^0.2.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.3.0', '^0.2.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('0.0.3', '^0.0.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.0.4', '^0.0.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.9', '16.x'), true);
+  assert.strictEqual(secflow.satisfiesRange('17.0.0', '16.x'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.3', '16.5.x'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.6.0', '16.5.x'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.0', '16.5'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.4.0', '16.5'), false);
+  assert.strictEqual(secflow.satisfiesRange('9.9.9', '*'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.5.1', '0.5.0 - 0.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.5.0', '0.5.0 - 0.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.5.2', '0.5.0 - 0.5.1'), false);
+  assert.strictEqual(secflow.satisfiesRange('0.4.9', '0.5.0 - 0.5.1'), false);
+  assert.strictEqual(secflow.satisfiesRange('2.3.4', '1.2.3 - 2.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('2.4.0', '1.2.3 - 2.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.0.0', '15.0.0 - 15.4.4'), false);
+  assert.strictEqual(secflow.satisfiesRange('15.4.4', '15.0.0 - 15.4.4'), true);
+});
+
+test('semver: prerelease ordering and unparseable input', () => {
+  assert.strictEqual(secflow.satisfiesRange('15.0.0-canary.0', '15.0.0-canary.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('15.0.0', '15.0.0-canary.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('15.0.0-canary.1', '>= 14.3.0-canary.77'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0-beta.2', '>= 1.0.0-beta.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0-beta.1', '>= 1.0.0-beta.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0-beta.1', '< 1.0.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0', '< 1.0.0-0'), false);
+  assert.strictEqual(secflow.compareVersions(secflow.parseVersion('1.0.0-alpha.10'), secflow.parseVersion('1.0.0-alpha.2')), 1);
+  assert.strictEqual(secflow.satisfiesRange('not-a-version', '>= 1.0.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0', '>= 16.3.?'), false); // x/`?` wildcard never throws
+  assert.strictEqual(typeof secflow.satisfiesRange('16.3.2', '< 16.3.?'), 'boolean');
+});
+
+test('repo slug normalization for every npm repository form', () => {
+  const slug = secflow.normalizeRepoSlug;
+  assert.strictEqual(slug('git+https://github.com/acme/lib-a.git'), 'acme/lib-a');
+  assert.strictEqual(slug('https://github.com/acme/lib-b'), 'acme/lib-b');
+  assert.strictEqual(slug('git://github.com/acme/lib-c.git'), 'acme/lib-c');
+  assert.strictEqual(slug('git@github.com:acme/lib-d.git'), 'acme/lib-d');
+  assert.strictEqual(slug('github:acme/lib-e'), 'acme/lib-e');
+  assert.strictEqual(slug('acme/lib-f'), 'acme/lib-f');
+  assert.strictEqual(slug({ type: 'git', url: 'git+https://github.com/acme/lib-g.git' }), 'acme/lib-g');
+  assert.strictEqual(slug('https://github.com/vercel/next.js/tree/main'), 'vercel/next.js');
+  assert.strictEqual(slug('ssh://git@github.com/acme/lib-h.git'), 'acme/lib-h');
+  assert.strictEqual(slug('https://gitlab.com/acme/lib-i'), null);
+  assert.strictEqual(slug(''), null);
+  assert.strictEqual(slug(undefined), null);
+});
+
+test('severity mapping: critical/high pass through, rest → warning', () => {
+  const m = secflow.mapAdvisorySeverity;
+  assert.strictEqual(m('critical'), 'critical');
+  assert.strictEqual(m('HIGH'), 'high');
+  assert.strictEqual(m('medium'), 'warning');
+  assert.strictEqual(m('moderate'), 'warning');
+  assert.strictEqual(m('low'), 'warning');
+  assert.strictEqual(m(undefined), 'warning');
+  assert.strictEqual(secflow.cvssV3BaseScore('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'), 9.8);
+  assert.strictEqual(secflow.cvssV3BaseScore('CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H'), 6.5);
+  assert.strictEqual(secflow.osvSeverity({ database_specific: { severity: 'CRITICAL' } }).severity, 'critical');
+  assert.strictEqual(secflow.osvSeverity({ database_specific: { severity: 'MODERATE' } }).severity, 'warning');
+  assert.strictEqual(secflow.osvSeverity({ severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }] }).severity, 'critical');
+  assert.strictEqual(secflow.osvSeverity({ severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H' }] }).severity, 'warning');
+  assert.strictEqual(secflow.osvSeverity({ severity: [{ type: 'CVSS_V3', score: '9.1' }] }).severity, 'critical');
+  assert.strictEqual(secflow.osvSeverity({}).severity, 'warning');
+});
+
+// ---------- advisory engine: end-to-end against the mock server ----------
+
+test('advisory: reports GitHub repo + OSV + hydrated advisories, dedupes, caches repos', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const r = run(['scan', '--path', advProj, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    const rules = adv.map(f => f.rule).sort();
+
+    // expected: 1 lib-a GH repo advisory, 1 scoped GH advisory (registry fallback +
+    // git@ slug), 1 dev-lib GH advisory (registry fallback + github: slug),
+    // 1 nested-lib OSV advisory, 1 dev-lib CVSS-only OSV advisory, 1 hydrated OSV advisory
+    assert.strictEqual(adv.length, 6, `expected 6 advisory findings, got ${adv.length}: ${JSON.stringify(rules)}`);
+
+    const a = adv.find(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa:'));
+    assert.ok(a, 'lib-a GH advisory missing');
+    assert.strictEqual(a.severity, 'high');
+    assert.strictEqual(a.file, 'package.json');
+    assert.strictEqual(a.line, 0);
+    assert.strictEqual(a.match, 'lib-a@1.0.0');
+    assert.ok(a.message.includes('fixed in 1.2.0'), `message should carry fixed version: ${a.message}`);
+    assert.ok(a.message.includes('https://github.com/acme/mono/security/advisories/GHSA-aaaa-1111-aaaa'), 'message should carry advisory html_url');
+    // repo-source + OSV-source of the same GHSA collapsed to one finding
+    assert.strictEqual(adv.filter(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa:')).length, 1, 'GHSA-aaaa duplicated across sources');
+
+    const scoped = adv.find(f => f.rule.startsWith('GHSA-cccc-2222-cccc:'));
+    assert.ok(scoped, 'scoped package advisory missing (registry fallback + git@ slug)');
+    assert.strictEqual(scoped.severity, 'critical');
+    assert.strictEqual(scoped.match, '@acme/scoped@2.1.0');
+
+    const dev = adv.find(f => f.rule.startsWith('GHSA-dddd-3333-dddd:'));
+    assert.ok(dev, 'devDependency advisory missing (hyphen range)');
+    assert.strictEqual(dev.severity, 'warning');
+    assert.strictEqual(dev.match, 'dev-lib@0.5.1');
+
+    const osvNested = adv.find(f => f.rule.startsWith('GHSA-osv9-9999-zzzz:'));
+    assert.ok(osvNested, 'OSV transitive advisory missing');
+    assert.strictEqual(osvNested.severity, 'high');
+    assert.strictEqual(osvNested.match, 'nested-lib@0.9.0');
+    assert.ok(osvNested.message.includes('fixed in 0.9.2'), `OSV fixed version missing: ${osvNested.message}`);
+
+    const cvssOnly = adv.find(f => f.rule.startsWith('CVE-2026-5555:'));
+    assert.ok(cvssOnly, 'CVSS-only OSV advisory missing');
+    assert.strictEqual(cvssOnly.severity, 'critical', 'CVSS 9.8 must map to critical');
+    assert.strictEqual(cvssOnly.match, 'dev-lib@0.5.1');
+
+    const hydrated = adv.find(f => f.rule.startsWith('GHSA-hydr-aaaa-bbbb:'));
+    assert.ok(hydrated, 'id-only OSV hit should be hydrated via /v1/vulns/<id>');
+    assert.strictEqual(hydrated.severity, 'critical');
+    assert.ok(hydrated.rule.includes('hydrated advisory'));
+    assert.ok(hydrated.message.includes('fixed in 3.1.5'));
+
+    // boundary: lib-b@1.2.0 is NOT in >= 1.0.0, < 1.2.0
+    assert.strictEqual(adv.some(f => f.match === 'lib-b@1.2.0'), false, 'lib-b@1.2.0 must not match >= 1.0.0, < 1.2.0');
+    // withdrawn advisory, other-package / non-npm vulnerabilities ignored
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-with-drawn-0001')), false, 'withdrawn advisory must be skipped');
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-other-pkg-0001')), false, 'other package advisory must be skipped');
+    // `file:` spec and `link` lock entries are ignored, never fetched
+    assert.ok(!mock.log().includes('linked-lib'), 'linked-lib (file: spec) must not be looked up');
+
+    // per-repo cache: lib-a and lib-b share acme/mono → one request
+    const reqs = mock.log().split('\n').filter(Boolean);
+    assert.strictEqual(reqs.filter(x => x.startsWith('GET /repos/acme/mono/security-advisories')).length, 1, `acme/mono fetched more than once:\n${mock.log()}`);
+    assert.strictEqual(reqs.filter(x => x.includes('/security-advisories')).length, 3, `expected 3 repo advisory fetches:\n${mock.log()}`);
+    assert.ok(reqs.some(x => x.startsWith('GET /@acme/scoped/latest')), 'registry fallback for @acme/scoped missing');
+    assert.ok(reqs.some(x => x.startsWith('GET /dev-lib/latest')), 'registry fallback for dev-lib missing');
+    assert.ok(reqs.every(x => x.endsWith('auth=no')), `no token set, yet Authorization was sent:\n${mock.log()}`);
+    assert.ok(reqs.some(x => x.startsWith('POST /v1/querybatch')), 'OSV batch not called');
+    assert.ok(reqs.some(x => x.startsWith('GET /v1/vulns/GHSA-hydr-aaaa-bbbb')), 'OSV detail lookup missing');
+
+    // high + critical block CI
+    assert.strictEqual(r.status, 1);
+    assert.deepStrictEqual(out.blocked, ['critical', 'high']);
+  } finally { mock.stop(); }
+});
+
+test('advisory: high-severity direct dep blocks --fail-on high, passes --fail-on critical', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const p = path.join(tmp, 'advisory-high');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'h', version: '1.0.0', dependencies: { 'lib-a': '^1.0.0' } });
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { version: '1.0.0' }, 'node_modules/lib-a': { version: '1.0.0' } } });
+    writeJson(path.join(p, 'node_modules/lib-a/package.json'), { name: 'lib-a', version: '1.0.0', repository: 'acme/mono' });
+
+    const r = run(['scan', '--path', p, '--fail-on', 'high', '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 1, `high finding must block --fail-on high, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.length, 1, `expected exactly 1 finding (GH + OSV deduped), got ${JSON.stringify(out.findings)}`);
+    assert.strictEqual(out.findings[0].engine, 'advisory');
+    assert.strictEqual(out.findings[0].severity, 'high');
+    assert.deepStrictEqual(out.blocked, ['high']);
+
+    const rc = run(['scan', '--path', p, '--fail-on', 'critical'], { env: mock.env });
+    assert.strictEqual(rc.status, 0, `high-only finding must not block --fail-on critical, got ${rc.status}`);
+  } finally { mock.stop(); }
+});
+
+test('advisory: deduped against an advisory npm audit already reported', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const p = path.join(tmp, 'advisory-npm-dedupe');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), [
+      'engines:', '  gitleaks: false', '  trivy: false', '  npmAudit: true', '  advisory: true', '  regex: false', 'failOn: critical, high', '',
+    ].join('\n'));
+    writeJson(path.join(p, 'package.json'), { name: 'd', version: '1.0.0', dependencies: { 'lib-a': '^1.0.0' } });
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { version: '1.0.0' }, 'node_modules/lib-a': { version: '1.0.0' } } });
+    writeJson(path.join(p, 'node_modules/lib-a/package.json'), { name: 'lib-a', version: '1.0.0', repository: 'acme/mono' });
+    const audit = JSON.stringify({
+      metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 1, critical: 0, total: 1 } },
+      vulnerabilities: {
+        'lib-a': {
+          name: 'lib-a', severity: 'high', isDirect: true, range: '1.0.0', fixAvailable: true, title: null,
+          via: [{ title: 'lib-a: range boundary advisory', severity: 'high', url: 'https://github.com/advisories/GHSA-aaaa-1111-aaaa' }],
+        },
+      },
+    }, null, 2);
+    const binDir = path.join(p, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    shim(binDir, 'npm', `#!/bin/sh\necho '${audit.replace(/'/g, "'\\''")}'\nexit 1\n`);
+    const env = { ...mock.env, PATH: `${binDir}:${process.env.PATH}` };
+
+    const r = run(['scan', '--path', p, '--json'], { env });
+    const out = JSON.parse(r.stdout);
+    const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+    const advFindings = out.findings.filter(f => f.engine === 'advisory');
+    assert.strictEqual(npmFindings.length, 1, `expected 1 npm-audit finding, got ${npmFindings.length}`);
+    assert.strictEqual(advFindings.length, 0, `advisory already in npm audit must be deduped, got ${JSON.stringify(advFindings)}`);
+    // both sources still ran (the GH repo and OSV were queried, then filtered)
+    assert.ok(mock.log().includes('/repos/acme/mono/security-advisories'), 'GH repo not queried');
+    assert.ok(mock.log().includes('POST /v1/querybatch'), 'OSV not queried');
+  } finally { mock.stop(); }
+});
+
+test('advisory: ignoreVulns suppresses by GHSA id or its CVE alias', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const p = path.join(tmp, 'advisory-ignore');
+    fs.cpSync(advProj, p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), [
+      'engines:', '  gitleaks: false', '  trivy: false', '  npmAudit: false', '  advisory: true', '  regex: false',
+      'failOn: critical, high',
+      'ignoreVulns: CVE-2026-1111, GHSA-cccc-2222-cccc',
+      '',
+    ].join('\n'));
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    // GHSA-aaaa is ignored via its CVE id, GHSA-cccc via its GHSA id
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa')), false, 'GHSA-aaaa should be ignored via CVE-2026-1111');
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-cccc-2222-cccc')), false, 'GHSA-cccc should be ignored by GHSA id');
+    assert.strictEqual(adv.length, 4, `expected the other 4 advisory findings, got ${JSON.stringify(adv.map(f => f.rule))}`);
+    assert.ok(adv.some(f => f.rule.startsWith('GHSA-dddd-3333-dddd')));
+    assert.ok(adv.some(f => f.rule.startsWith('GHSA-osv9-9999-zzzz')));
+  } finally { mock.stop(); }
+});
+
+test('advisory: --skip advisory disables it; --skip npm does not', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const skipped = run(['scan', '--path', advProj, '--skip', 'advisory', '--json'], { env: mock.env });
+    const outSkipped = JSON.parse(skipped.stdout);
+    assert.strictEqual(outSkipped.findings.filter(f => f.engine === 'advisory').length, 0, '--skip advisory must report nothing');
+    assert.strictEqual(skipped.status, 0, `--skip advisory should exit 0, got ${skipped.status}`);
+    assert.strictEqual(mock.log().trim(), '', `--skip advisory must not make network calls:\n${mock.log()}`);
+
+    // npm skipped but advisory still runs (separate engine + separate skip key)
+    const p = path.join(tmp, 'advisory-skip-npm');
+    fs.mkdirSync(p, { recursive: true });
+    fs.cpSync(advProj, p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), [
+      'engines:', '  gitleaks: false', '  trivy: false', '  npmAudit: true', '  advisory: true', '  regex: false', 'failOn: critical, high', '',
+    ].join('\n'));
+    const r = run(['scan', '--path', p, '--skip', 'npm', '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'npm-audit').length, 0, 'npm should be skipped');
+    assert.ok(out.findings.filter(f => f.engine === 'advisory').length > 0, '--skip npm alone must not disable the advisory engine');
+  } finally { mock.stop(); }
+});
+
+test('advisory: SECFLOW_NO_NETWORK=1 disables every network call', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const r = run(['scan', '--path', advProj, '--json'], { env: { ...mock.env, SECFLOW_NO_NETWORK: '1' } });
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'advisory').length, 0, 'offline mode must skip the advisory engine');
+    assert.strictEqual(r.status, 0);
+    assert.strictEqual(mock.log().trim(), '', `offline mode made network calls:\n${mock.log()}`);
+    assert.ok(r.stderr.includes('advisory: skipped'), `expected skip note on stderr: ${r.stderr.slice(0, 200)}`);
+    // and the default run() helper (offline) never reaches the network either
+    assert.strictEqual(run(['scan', '--path', advProj, '--skip', 'advisory,regex', '--json']).status, 0);
+  } finally { mock.stop(); }
+});
+
+test('advisory: GitHub 403 rate limit warns once and continues with other repos', () => {
+  const cfg = JSON.parse(JSON.stringify(MOCK_ADV_CONFIG));
+  cfg.advisories['acme/mono'] = { status: 403 };
+  const mock = startMock(cfg);
+  try {
+    const r = run(['scan', '--path', advProj, '--json'], { env: mock.env });
+    assert.ok(r.status === 0 || r.status === 1, `scan must not crash on 403, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    assert.ok(/warn: advisory: GitHub rate-limited \(403\) for acme\/mono/.test(r.stderr), `missing rate-limit warning: ${r.stderr.slice(0, 400)}`);
+    assert.ok(!r.stderr.includes('error:'), `scan threw on 403: ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    // the rate-limited repo contributes nothing; the same GHSA still arrives via OSV
+    const la = adv.find(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa'));
+    assert.ok(la && la.message.startsWith('OSV advisory'), `rate-limited repo must not contribute a GitHub-sourced finding: ${JSON.stringify(la)}`);
+    assert.ok(adv.some(f => f.rule.startsWith('GHSA-cccc-2222-cccc')), 'other repos must still be scanned');
+    assert.strictEqual(mock.log().split('\n').filter(x => x.startsWith('GET /repos/acme/mono/')).length, 1, 'rate-limited repo should be attempted once (cached)');
+  } finally { mock.stop(); }
+});
+
+test('advisory: GITHUB_TOKEN is sent as Bearer and never logged', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const token = 'mock-token-abc123';
+    const r = run(['scan', '--path', advProj, '--json'], { env: { ...mock.env, GITHUB_TOKEN: token } });
+    assert.strictEqual(mock.log().includes('auth=yes'), true, 'Authorization header was not sent');
+    assert.strictEqual(mock.log().includes(token), false, 'token leaked into the request log');
+    assert.strictEqual(r.stdout.includes(token), false, 'token leaked into stdout');
+    assert.strictEqual(r.stderr.includes(token), false, 'token leaked into stderr');
+  } finally { mock.stop(); }
+});
+
+test('advisory: OSV batch is chunked at 1000 queries', () => {
+  const mock = startMock({ osv: {}, advisories: {} });
+  try {
+    const p = path.join(tmp, 'advisory-chunks');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'c', version: '1.0.0' });
+    const packages = { '': { name: 'c', version: '1.0.0' } };
+    for (let i = 0; i < 1005; i++) packages[`node_modules/pkg-${i}`] = { version: '1.0.0' };
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages });
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 0, `expected clean scan, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    const batches = mock.log().split('\n').filter(x => x.startsWith('POST /v1/querybatch'));
+    assert.strictEqual(batches.length, 2, `expected 2 chunks for 1005 packages, got ${batches.length}:\n${mock.log()}`);
+  } finally { mock.stop(); }
+});
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

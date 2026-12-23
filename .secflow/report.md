@@ -1,6 +1,6 @@
 # secflow report — demo
 
-> Generated 2026-12-23T19:13:33.570Z — secflow v0.5.0
+> Generated 2026-12-23T19:14:29.074Z — secflow v0.5.0
 
 ## Summary
 

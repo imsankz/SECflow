@@ -611,6 +611,45 @@ const ADVISORY_YML = [
   '',
 ].join('\n');
 
+function advisoryProject(tag, packages) {
+  const dir = path.join(tmp, `advisory-${tag}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'secflow.yml'), ADVISORY_YML);
+  writeJson(path.join(dir, 'package.json'), { name: tag, version: '1.0.0' });
+  const lock = { lockfileVersion: 3, packages: { '': { name: tag, version: '1.0.0' } } };
+  let i = 0;
+  for (const { name, versions } of packages) {
+    for (const version of versions) {
+      lock.packages[`node_modules/case${i++}/node_modules/${name}`] = { version };
+    }
+  }
+  writeJson(path.join(dir, 'package-lock.json'), lock);
+  return dir;
+}
+
+function ghsaFixture(id, summary, severity, vulnerabilities) {
+  return {
+    ghsa_id: id, severity, summary, html_url: `https://github.com/advisories/${id}`, withdrawn_at: null,
+    identifiers: [{ type: 'GHSA', value: id }], vulnerabilities,
+  };
+}
+
+function npmEntry(name, range, patched) {
+  return { package: { ecosystem: 'npm', name }, vulnerable_version_range: range, patched_versions: patched };
+}
+
+// Scan one fixture project and return the sorted set of affected versions for
+// `ghsaId` on `pkgName` from the advisory engine.
+function affectedVersions(tag, pkgName, versions, config, ghsaId) {
+  const mock = startMock(config);
+  try {
+    const dir = advisoryProject(tag, [{ name: pkgName, versions }]);
+    const r = run(['scan', '--path', dir, '--json'], { env: mock.env });
+    const findings = JSON.parse(r.stdout).findings.filter(f => f.engine === 'advisory' && f.rule.startsWith(`${ghsaId}:`));
+    return findings.map(f => f.match.slice(`${pkgName}@`.length)).sort();
+  } finally { mock.stop(); }
+}
+
 const MOCK_ADV_CONFIG = {
   advisories: {
     'acme/mono': [
@@ -913,6 +952,179 @@ test('advisory: open-ended repo range with a later patched_versions is not a fin
     assert.strictEqual(rCur.status, 0, `16.5.3 is past both fixes and must exit 0, got ${rCur.status}: ${rCur.stderr.slice(0, 300)}`);
     assert.strictEqual(JSON.parse(rCur.stdout).findings.filter(f => f.engine === 'advisory').length, 0, 'no advisory findings for next@16.5.3');
   } finally { mock.stop(); }
+});
+
+test('normalizeRepoRange: open-ended multi-lower-bound chains → lowest bound; bounded untouched', () => {
+  const n = secflow.normalizeRepoRange;
+  assert.strictEqual(n('>= 13.3, >= 14, >=15, >=16'), '>= 13.3');
+  assert.strictEqual(n('>=14.3.0-canary.77, >=15, >=16'), '>= 14.3.0-canary.77');
+  assert.strictEqual(n('>= 14, >= 13.3'), '>= 13.3');
+  assert.strictEqual(n('>= 16.0.0'), '>= 16.0.0');
+  assert.strictEqual(n('>= 16.0.0, < 16.5.2'), '>= 16.0.0, < 16.5.2');
+  assert.strictEqual(n('>= 16.0.0, <= 16.5.1'), '>= 16.0.0, <= 16.5.1');
+  assert.strictEqual(n('>=10.4.0, <=15.0.4'), '>=10.4.0, <=15.0.4');
+  assert.strictEqual(n('> 1.0.0, >= 2.0.0'), '> 1.0.0');
+  assert.strictEqual(n('> 1.0.0, >= 1.0.0'), '>= 1.0.0');
+  assert.strictEqual(n('*'), '*');
+  assert.strictEqual(n('^1.2.3'), '^1.2.3');
+  assert.strictEqual(n(''), '');
+});
+
+test('isPatchedVersion: 5j59-shaped per-minor floor matrix (canary lines)', () => {
+  const p = secflow.isPatchedVersion;
+  const patched = '14.2.35, 15.0.7, 15.1.11, 15.2.8, 15.3.8, 15.4.10, 15.5.9, 15.6.0-canary.60, 16.0.10, 16.1.0-canary.19';
+  // affected (false) vs patched (true) per the review card matrix
+  assert.strictEqual(p('16.1.0-canary.17', patched), false, '16.1.0-canary.17 < 16.1.0-canary.19 → affected');
+  assert.strictEqual(p('16.1.0-canary.18', patched), false, '16.1.0-canary.18 < 16.1.0-canary.19 → affected');
+  assert.strictEqual(p('16.1.0-canary.19', patched), true);
+  assert.strictEqual(p('16.0.9', patched), false);
+  assert.strictEqual(p('16.0.10', patched), true);
+  assert.strictEqual(p('16.5.3', patched), true);
+  assert.strictEqual(p('14.1.0', patched), false, '14.1.0 below the 14.2.35 fix → affected');
+  assert.strictEqual(p('14.2.34', patched), false);
+  assert.strictEqual(p('14.2.35', patched), true);
+  assert.strictEqual(p('15.6.0-canary.1', patched), false);
+  assert.strictEqual(p('15.6.0-canary.59', patched), false);
+  assert.strictEqual(p('15.6.0-canary.60', patched), true);
+  assert.strictEqual(p('15.6.0', patched), true, 'release > canary.60 → patched');
+  assert.strictEqual(p('15.5.10', patched), true);
+});
+
+test('isPatchedVersion: major-newer fixes clear, higher-major-only fixes do not', () => {
+  const p = secflow.isPatchedVersion;
+  assert.strictEqual(p('17.0.0', '16.5.2'), true, 'newer major than every listed fix is patched');
+  assert.strictEqual(p('14.0.9', '15.0.5'), false, 'fix only on a newer major → older line not cleared');
+  assert.strictEqual(p('13.5.8', '13.5.7, 14.2.10'), true, 'same-major floor 13.5.7 at/behind installed clears');
+  assert.strictEqual(p('13.5.6', '13.5.7, 14.2.10'), false, 'same-major floor ahead of installed → affected');
+});
+
+test('isPatchedVersion: 9qr9-shaped per-minor floor matrix (v-prefixed fixes)', () => {
+  const p = secflow.isPatchedVersion;
+  const patched = 'v16.0.7, v15.5.7, v15.4.8, v15.3.6, v15.2.6, v15.1.9, v15.0.5, 15.6.0-canary.58, 16.1.0-canary.12';
+  assert.strictEqual(p('16.0.6', patched), false);
+  assert.strictEqual(p('16.0.7', patched), true);
+  assert.strictEqual(p('15.5.6', patched), false);
+  assert.strictEqual(p('15.5.7', patched), true);
+  assert.strictEqual(p('16.1.0-canary.11', patched), false);
+  assert.strictEqual(p('16.1.0-canary.12', patched), true);
+  assert.strictEqual(p('16.5.3', patched), true);
+  assert.strictEqual(p('15.6.0-canary.57', patched), false, 'below 15.6.0-canary.58 → affected');
+  assert.strictEqual(p('15.6.0-canary.58', patched), true);
+  assert.strictEqual(p('15.6.0-canary.59', patched), true, 'above 15.6.0-canary.58 → patched');
+  assert.strictEqual(p('15.6.0', patched), true);
+});
+
+test('advisory: 5j59-shaped multi-lower-bound range + canary floors (end-to-end matrix)', () => {
+  const PATCHED = '14.2.35, 15.0.7, 15.1.11, 15.2.8, 15.3.8, 15.4.10, 15.5.9, 15.6.0-canary.60, 16.0.10, 16.1.0-canary.19';
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-5j59-xgg2-r9c4', 'next: 5j59-shaped advisory', 'high', [
+          npmEntry('next', '>= 13.3, >= 14, >=15, >=16', PATCHED),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const versions = [
+    '13.2.9', '14.1.0', '14.2.34', '14.2.35', '15.0.7', '15.5.10',
+    '15.6.0-canary.1', '15.6.0-canary.59', '15.6.0-canary.60', '15.6.0',
+    '16.0.9', '16.0.10', '16.1.0-canary.17', '16.1.0-canary.18', '16.1.0-canary.19', '16.5.3',
+  ];
+  const got = affectedVersions('5j59-shape', 'next', versions, config, 'GHSA-5j59-xgg2-r9c4');
+  assert.deepStrictEqual(got, [
+    '14.1.0', '14.2.34', '15.6.0-canary.1', '15.6.0-canary.59',
+    '16.0.9', '16.1.0-canary.17', '16.1.0-canary.18',
+  ]);
+});
+
+test('advisory: 9qr9-shaped multi-lower-bound range + per-line patched (end-to-end matrix)', () => {
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-9qr9-h5gf-34mp', 'next: 9qr9-shaped advisory', 'high', [
+          npmEntry('next', '>=14.3.0-canary.77, >=15, >=16',
+            'v16.0.7, v15.5.7, v15.4.8, v15.3.6, v15.2.6, v15.1.9, v15.0.5, 15.6.0-canary.58, 16.1.0-canary.12'),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const versions = [
+    '14.3.0-canary.76', '15.5.6', '15.6.0-canary.57', '15.6.0-canary.58',
+    '16.0.6', '16.0.7', '16.1.0-canary.11', '16.1.0-canary.12', '16.5.3',
+  ];
+  const got = affectedVersions('9qr9-shape', 'next', versions, config, 'GHSA-9qr9-h5gf-34mp');
+  assert.deepStrictEqual(got, ['15.5.6', '15.6.0-canary.57', '16.0.6', '16.1.0-canary.11']);
+});
+
+test('advisory: gp8f two-entry advisory clears patched 13.5.7/13.5.8 via consolidated patched_versions', () => {
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-gp8f-8m3g-qvj9', 'next: gp8f two-entry advisory', 'high', [
+          npmEntry('next', '>=13.5.1', '13.5.7'),
+          npmEntry('next', '<14.2.10', '14.2.10'),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const versions = ['13.5.6', '13.5.7', '13.5.8', '14.1.0', '14.2.9', '14.2.10', '15.0.0', '16.5.3'];
+  const got = affectedVersions('gp8f-shape', 'next', versions, config, 'GHSA-gp8f-8m3g-qvj9');
+  assert.deepStrictEqual(got, ['13.5.6', '14.1.0', '14.2.9']);
+});
+
+test('advisory: bounded next range still trusts satisfiesRange (16.4.6 matches >= 16.0.0, < 16.5.2; 16.5.2 not)', () => {
+  const config = {
+    advisories: {
+      'vercel/next.js': [
+        ghsaFixture('GHSA-bnd1-0000-0001', 'next: bounded range advisory', 'high', [
+          npmEntry('next', '>= 16.0.0, < 16.5.2', '16.5.2'),
+        ]),
+      ],
+    },
+    registry: { next: { repository: 'https://github.com/vercel/next.js' } },
+    osv: {},
+  };
+  const got = affectedVersions('bounded-next', 'next', ['16.4.6', '16.5.2'], config, 'GHSA-bnd1-0000-0001');
+  assert.deepStrictEqual(got, ['16.4.6']);
+});
+
+test('advisory: bounded glob range still trusts satisfiesRange (14.0.9 matches >=10.4.0, <=15.0.4; 15.0.5 not)', () => {
+  const config = {
+    advisories: {
+      'isaacs/node-glob': [
+        ghsaFixture('GHSA-glob-0000-0002', 'glob: bounded range advisory', 'high', [
+          npmEntry('glob', '>=10.4.0, <=15.0.4', '15.0.5'),
+        ]),
+      ],
+    },
+    registry: { glob: { repository: 'https://github.com/isaacs/node-glob' } },
+    osv: {},
+  };
+  const got = affectedVersions('bounded-glob', 'glob', ['14.0.9', '15.0.5'], config, 'GHSA-glob-0000-0002');
+  assert.deepStrictEqual(got, ['14.0.9']);
+});
+
+test('advisory: sibling entry patched_versions clears a match even when the matched entry lists none', () => {
+  const config = {
+    advisories: {
+      'acme/two-entry': [
+        ghsaFixture('GHSA-sibl-0000-0001', 'two-entry consolidated fix', 'high', [
+          npmEntry('lib-x', '>=1.0.0', ''),
+          npmEntry('lib-x', '<1.2.0', '1.2.0'),
+        ]),
+      ],
+    },
+    registry: { 'lib-x': { repository: 'https://github.com/acme/two-entry' } },
+    osv: {},
+  };
+  const got = affectedVersions('sibling-patched', 'lib-x', ['1.1.9', '1.2.0'], config, 'GHSA-sibl-0000-0001');
+  assert.deepStrictEqual(got, ['1.1.9']);
 });
 
 test('severity mapping: critical/high pass through, rest → warning', () => {

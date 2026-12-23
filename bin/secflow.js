@@ -891,25 +891,69 @@ function isPatchedVersion(version, patched) {
     if (maxPatchedMajor === null || partial.major > maxPatchedMajor) maxPatchedMajor = partial.major;
   }
   if (maxPatchedMajor !== null && installed.major > maxPatchedMajor) return true; // newer line than any listed fix
-  for (const f of floors) {
-    if (f.major !== installed.major) continue; // stay on the installed release line
-    if (compareVersions(installed, f) >= 0) return true;
-  }
-  return false;
+  // Per-minor floor: a fix only clears versions on its own release line unless
+  // the installed version is below a later fix on the same major. A lower-minor
+  // fix (16.0.10) must not clear a still-vulnerable prerelease on a newer minor
+  // (16.1.0-canary.17 vs 16.1.0-canary.19).
+  const sameMajor = floors.filter(f => f.major === installed.major);
+  if (!sameMajor.length) return false; // no listed fix on this major → not cleared
+  const sameLine = sameMajor.filter(f => f.minor === installed.minor);
+  if (sameLine.length) return !sameLine.some(f => compareVersions(f, installed) > 0);
+  const higher = sameMajor.filter(f => f.minor > installed.minor);
+  return !higher.some(f => compareVersions(f, installed) > 0);
 }
 
-// Match one repo's advisory feed against an installed package.
+// GitHub repo advisories publish open-ended multi-line ranges as a chain of
+// lower bounds (`>= 13.3, >= 14, >=15, >=16`). `satisfiesRange` ANDs them into
+// `>= 16`, so older affected lines never match; the chain is really an OR over
+// release lines, i.e. the lowest lower bound. Ranges with an upper bound
+// (`<` / `<=`) or an OR group are already precise and left untouched.
+function normalizeRepoRange(range) {
+  const raw = typeof range === 'string' ? range.trim() : '';
+  if (!raw || raw.includes('<') || raw.includes('||')) return raw;
+  const tokens = raw.replace(/\band\b/gi, ' ').replace(/,/g, ' ').split(/\s+/).filter(Boolean);
+  if (!tokens.length) return raw;
+  const bounds = [];
+  for (let i = 0; i < tokens.length; i++) {
+    let tok = tokens[i].replace(/^=>/, '>=');
+    if (/^(>=|>)$/.test(tok)) {
+      if (i + 1 >= tokens.length) return raw;
+      tok += tokens[++i];
+    }
+    const m = /^(>=|>)(.+)$/.exec(tok);
+    if (!m) return raw; // not a pure lower-bound chain (^, ~, x-range, bare)
+    const v = parseVersion(m[2]);
+    if (!v) return raw;
+    bounds.push({ op: m[1], raw: m[2], v });
+  }
+  let lowest = bounds[0];
+  for (const b of bounds) {
+    const c = compareVersions(b.v, lowest.v);
+    if (c < 0 || (c === 0 && b.op === '>=' && lowest.op === '>')) lowest = b;
+  }
+  return `${lowest.op} ${lowest.raw}`;
+}
+
+// Match one repo's advisory feed against an installed package. Sibling
+// `vulnerabilities[]` entries of one advisory describe the same package's fix
+// set, so patched versions are consolidated across every matching entry before
+// deciding whether the installed version is cleared.
 function matchRepoAdvisories(advisories, name, version, emit) {
   for (const adv of advisories) {
     if (!adv || adv.withdrawn_at != null) continue;
     const ids = advisoryIdsFromGithub(adv);
     const ghsa = adv.ghsa_id || advisoryAnchorId(ids) || 'advisory';
+    const entries = (Array.isArray(adv.vulnerabilities) ? adv.vulnerabilities : [])
+      .filter(vuln => vuln && vuln.package && vuln.package.ecosystem === 'npm' && vuln.package.name === name);
+    if (!entries.length) continue;
+    const consolidatedPatched = entries
+      .map(vuln => vuln.patched_versions || vuln.first_patched_version || '')
+      .filter(Boolean)
+      .join(', ');
     let hit = null;
-    for (const vuln of (Array.isArray(adv.vulnerabilities) ? adv.vulnerabilities : [])) {
-      const pkg = vuln && vuln.package;
-      if (!pkg || pkg.ecosystem !== 'npm' || pkg.name !== name) continue;
-      if (!satisfiesRange(version, vuln.vulnerable_version_range)) continue;
-      if (isPatchedVersion(version, vuln.patched_versions || vuln.first_patched_version)) continue;
+    for (const vuln of entries) {
+      if (!satisfiesRange(version, normalizeRepoRange(vuln.vulnerable_version_range))) continue;
+      if (isPatchedVersion(version, consolidatedPatched)) continue;
       hit = vuln;
       break;
     }
@@ -1517,4 +1561,5 @@ module.exports = {
   lockedPackages,
   advisoryTargets,
   isPatchedVersion,
+  normalizeRepoRange,
 };

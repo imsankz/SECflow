@@ -190,7 +190,7 @@ Read [`llms.txt`](llms.txt) (short) or [`llms-full.txt`](llms-full.txt) for the 
 
 - **Single-file CLI, zero npm deps** — everything lives in [`bin/secflow.js`](bin/secflow.js), Node 18+ stdlib only.
 - **Test fixtures use deliberately-invalid `REPLACEME` tokens** so GitHub push protection passes. Never commit real-looking fake secrets.
-- After changes: `npm test` must pass **50/50** (49 + the gitleaks engine test auto-skipped when the binary isn't installed), and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
+- After changes: `npm test` must pass **60/60** (59 + the gitleaks engine test auto-skipped when the binary isn't installed), and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
 - The report format is the contract for the AI fix layer — don't change fields without updating consumers.
 - `secflow verify` re-runs the scan pipeline and compares against the previous report — use it to confirm fixes landed and catch regressions.
 - `secflow baseline` snapshots accepted findings into `.secflow/baseline.json`; `secflow scan --baseline` subtracts them from results.

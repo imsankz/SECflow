@@ -38,7 +38,7 @@ Catches dependency advisories that `npm audit` (and OSV) lag on — e.g. the 8 N
 
 ## Verification gates (run after any change)
 
-1. `npm test` → 50 passed, 0 failed (plain node asserts; gitleaks test auto-skips if binary missing; existing tests set `SECFLOW_NO_NETWORK=1`; advisory tests spawn a local mock HTTP server via `node` child process + env overrides).
+1. `npm test` → 60 passed, 0 failed (plain node asserts; gitleaks test auto-skips if binary missing; existing tests set `SECFLOW_NO_NETWORK=1`; advisory tests spawn a local mock HTTP server via `node` child process + env overrides).
 2. Self-scan: `node bin/secflow.js scan --skip trivy` → 0 findings (repo's own secflow.yml excludes tests/).
 
 ## Hard rules

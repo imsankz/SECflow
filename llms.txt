@@ -14,7 +14,7 @@ Install: `npm i -g secflow` (or `pnpm add -g secflow`, or `npx secflow@latest`).
 - [bin/secflow.js](bin/secflow.js) — the entire CLI (single file, zero deps, Node 18+)
 - [action.yml](action.yml) — composite GitHub Action (`uses: imsankz/secflow@v0.5.1`, pin to the latest release tag; `github-token` input feeds the advisory engine)
 - [examples/security.yml](examples/security.yml) — example consumer workflow
-- [tests/run.js](tests/run.js) — smoke tests (50 tests, plain node asserts, `npm test`; advisory tests run against a local mock HTTP server)
+- [tests/run.js](tests/run.js) — smoke tests (60 tests, plain node asserts, `npm test`; advisory tests run against a local mock HTTP server)
 - [secflow.yml](secflow.yml) — self-config (excludes tests/ from self-scan)
 
 ## CI
@@ -26,5 +26,5 @@ Install: `npm i -g secflow` (or `pnpm add -g secflow`, or `npx secflow@latest`).
 
 ## Conventions for agents
 - Test fixtures use invalid `REPLACEME` tokens — never real-looking fake secrets (GitHub push protection blocks them).
-- Verify before done: `npm test` (50/50; 49 + gitleaks test auto-skipped without the binary) + `node bin/secflow.js scan --skip trivy` (0 findings).
+- Verify before done: `npm test` (60/60; 59 + gitleaks test auto-skipped without the binary) + `node bin/secflow.js scan --skip trivy` (0 findings).
 - Engines: gitleaks, trivy, npmAudit, advisory, regex. `--skip` takes a comma list (`--skip gitleaks,trivy,npm,advisory,regex`). `advisory` is independent of `npm`: it queries GitHub repo security advisories (direct deps + transitive non-dev packages, ≤300 unique repos, 6 at a time) + OSV (all locked packages) with global `fetch` only. Offline/tests: `SECFLOW_NO_NETWORK=1`. Token: `GITHUB_TOKEN`/`GH_TOKEN` (Bearer, never logged; 5000/h vs 60/h — a 403/429 with `x-ratelimit-remaining: 0`/`retry-after` logs one warning and skips remaining repo lookups).

@@ -1,11 +1,11 @@
 # SECflow — full brief for AI coding agents
 
-SECflow (npm package `secflow`) is a zero-dependency, single-file security scanner for repos written by/with AI coding agents. It unifies gitleaks (secrets), trivy (dep/container CVEs, opt-in), `npm audit`, and custom regex rules into one report with AI-ready fix briefs. MIT licensed. Node >= 18.
+SECflow (npm package `secflow`) is a zero-dependency, single-file security scanner for repos written by/with AI coding agents. It unifies gitleaks (secrets), trivy (dep/container CVEs, opt-in), `npm audit`, an advisory engine (GitHub repository security advisories + OSV), and custom regex rules into one report with AI-ready fix briefs. MIT licensed. Node >= 18.
 
 ## Commands (user-facing)
 
 ```
-secflow scan [--path DIR] [--skip gitleaks,trivy,npm,regex] [--fail-on critical,high] [--json]
+secflow scan [--path DIR] [--skip gitleaks,trivy,npm,advisory,regex] [--fail-on critical,high] [--json]
 secflow report [--path DIR]        # print last scan's AI-ready brief (.secflow/report.md)
 secflow init [--path DIR]          # write secflow.yml
 secflow install-hook [--path DIR]  # pre-commit hook → gitleaks --staged
@@ -16,17 +16,29 @@ Exit codes: 0 = clean, 1 = findings at/above failOn, 2 = internal error.
 
 ## Architecture
 
-Everything is `bin/secflow.js`. Flow: parse args → load `secflow.yml` over DEFAULT_CONFIG → run enabled engines (gitleaks, trivy, npm audit, regex walker) → dedupe by engine|file|line|rule → write `.secflow/report.md` + `report.json` → exit per failOn.
+Everything is `bin/secflow.js`. Flow: parse args → load `secflow.yml` over DEFAULT_CONFIG → run enabled engines (gitleaks, trivy, npm audit, advisory, regex walker) → dedupe by engine|file|line|rule → write `.secflow/report.md` + `report.json` → exit per failOn. The CLI only runs when the file is executed directly (`if (require.main === module) main()`); helper functions (`satisfiesRange`, `normalizeRepoSlug`, …) are exported via `module.exports` for the test suite.
 
-- Config parsing is a deliberate YAML subset: flat keys, `engines.*`, `failOn`, `excludePaths` (comma list), `customRegex.<name>: { pattern: '…', severity: … }`.
+- Config parsing is a deliberate YAML subset: flat keys, `engines.*`, `failOn`, `ignoreVulns`, `excludePaths` (comma list), `customRegex.<name>: { pattern: '…', severity: … }`.
 - `excludePaths` entries get trailing slashes normalized before comparison (dir-name match).
 - CLI `--fail-on` overrides yml `failOn`; applies to both `scan` and `ci` via `applyCliFailOn()`.
 - Regex engine always re-adds `.git`, `node_modules`, `.secflow` to excludes.
 - Report format (fields: engine, severity, rule, file, line, match, message) is the contract for the AI fix layer — do not change without updating consumers.
 
+## Advisory engine (`engines.advisory`, engine name `advisory`)
+
+Catches dependency advisories that `npm audit` (and OSV) lag on — e.g. the 8 Next.js GHSA published 2026-12-15 were missed by `npm audit` and OSV for next@16.4.6 but present in the repo advisory feed. Zero deps, global `fetch` only, runs for `scan`/`ci`/`verify` right after npm audit.
+
+- Source A — direct deps (`dependencies` + `devDependencies` + `optionalDependencies`): installed version from package-lock v3 `packages["node_modules/<name>"].version` (nested keys walked too) else `node_modules/<name>/package.json`; repo slug from `node_modules/<name>/package.json.repository`, else `GET $SECFLOW_NPM_REGISTRY/<name>/latest`, normalized from `git+https://github.com/o/r.git`, `https://github.com/o/r`, `git://…`, `git@github.com:o/r.git`, `github:o/r`, `o/r` (non-GitHub skipped, `file:`/`link:`/`workspace:` specs skipped). Then `GET $SECFLOW_GITHUB_API/repos/<o>/<r>/security-advisories?per_page=100` (headers `User-Agent: secflow`, `Accept: application/vnd.github+json`, `Authorization: Bearer $GITHUB_TOKEN|$GH_TOKEN` when set); per-repo cache, 8s timeout, 403/429/errors warn once and continue, `withdrawn_at != null` skipped, only `package.ecosystem === 'npm' && package.name === <dep>` entries matched with `satisfiesRange(version, vulnerable_version_range)`.
+- Source B — OSV: `POST $SECFLOW_OSV_API/v1/querybatch` in ≤1000 chunks for every lockfile package (transitive + dev, `link` entries skipped), results aligned by index. querybatch only returns `{id, modified}`, so details are hydrated from `GET /v1/vulns/<id>` (cap 250/run, concurrency 6). Severity: `database_specific.severity` (CRITICAL/HIGH → critical/high, MODERATE/MEDIUM/LOW → warning), else CVSS (≥9 critical, ≥7 high, else warning; numeric scores and CVSS v3 vectors), else warning. Fixed version = last `fixed` event in the affected range.
+- Findings: `{ engine: 'advisory', severity, rule: '<id>: <summary>' (≤200 chars), file: 'package.json', line: 0, match: '<name>@<version>', message }`.
+- Dedupe: key `<GHSA-or-CVE-anchor>|<name>@<version>` (internal, GH vs OSV), plus against npm-audit's findings (GHSA ids collected from `via[].url` before advisory runs) and `cfg.ignoreVulns` (matches GHSA id, CVE id or any alias).
+- Severity mapping: critical→critical, high→high, everything else→warning.
+- Env: `SECFLOW_NO_NETWORK=1` (or no global fetch) → skip entirely; `GITHUB_TOKEN`/`GH_TOKEN`; `SECFLOW_GITHUB_API`, `SECFLOW_OSV_API`, `SECFLOW_NPM_REGISTRY` override endpoints (tests/proxies). Tokens are never logged.
+- `--skip npm` does NOT disable it; `--skip advisory` does. `engines.advisory: false` in secflow.yml also disables it.
+
 ## Verification gates (run after any change)
 
-1. `npm test` → 19 passed, 0 failed (plain node asserts; gitleaks test auto-skips if binary missing).
+1. `npm test` → 42 passed, 0 failed (plain node asserts; gitleaks test auto-skips if binary missing; existing tests set `SECFLOW_NO_NETWORK=1`; advisory tests spawn a local mock HTTP server via `node` child process + env overrides).
 2. Self-scan: `node bin/secflow.js scan --skip trivy` → 0 findings (repo's own secflow.yml excludes tests/).
 
 ## Hard rules

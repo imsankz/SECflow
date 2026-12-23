@@ -10,6 +10,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          # full history: gitleaks-action scans `base^..head`, which a shallow
+          # (depth 1) pull_request checkout cannot resolve
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 20

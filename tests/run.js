@@ -6,7 +6,7 @@
 'use strict';
 
 const assert = require('node:assert');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -14,8 +14,26 @@ const path = require('node:path');
 const BIN = path.join(__dirname, '..', 'bin', 'secflow.js');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'secflow-test-'));
 
+// Git exports GIT_DIR / GIT_WORK_TREE to hooks, which makes `git init` in a
+// temp fixture operate on the repo being pushed instead of the fixture. Strip
+// them so the suite behaves the same from a shell and from inside a hook.
+function gitSafeEnv(base = process.env) {
+  const out = { ...base };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete out[k];
+  return out;
+}
+
+// Offline by default: the advisory engine talks to GitHub/OSV/the npm registry,
+// so every existing test runs with SECFLOW_NO_NETWORK=1 to stay deterministic.
+// Only the advisory tests opt in, by passing their own env pointing at mocks.
 function run(args, opts = {}) {
-  return spawnSync('node', [BIN, ...args], { encoding: 'utf8', ...opts });
+  const { env, ...rest } = opts;
+  const fullEnv = gitSafeEnv({ ...process.env, SECFLOW_NO_NETWORK: '1', ...(env || {}) });
+  return spawnSync('node', [BIN, ...args], { encoding: 'utf8', ...rest, env: fullEnv });
+}
+
+function git(args, opts = {}) {
+  return spawnSync('git', args, { encoding: 'utf8', ...opts, env: gitSafeEnv() });
 }
 
 // Shim an executable on PATH. Used to fake `npm audit` output deterministically
@@ -95,9 +113,9 @@ try { execFileSync('which', ['gitleaks'], { stdio: 'ignore' }); hasGitleaks = tr
 if (hasGitleaks) {
   test('gitleaks engine detects secret in committed fixture', () => {
     // init git repo, commit the secret, scan
-    spawnSync('git', ['init', '-q'], { cwd: proj });
-    spawnSync('git', ['add', '-A'], { cwd: proj });
-    spawnSync('git', ['-c', 'user.email=t@t.t', '-c', 'user.name=t', 'commit', '-qm', 'fixture'], { cwd: proj });
+    git(['init', '-q'], { cwd: proj });
+    git(['add', '-A'], { cwd: proj });
+    git(['-c', 'user.email=t@t.t', '-c', 'user.name=t', 'commit', '-qm', 'fixture'], { cwd: proj });
     const r = run(['scan', '--path', proj, '--skip', 'trivy,npm,regex', '--json']);
     const out = JSON.parse(r.stdout);
     const g = out.findings.filter(f => f.engine === 'gitleaks');
@@ -109,7 +127,9 @@ if (hasGitleaks) {
 
 // ---------- ci mode ----------
 test('ci mode blocks on critical', () => {
-  const r = run(['ci', '--path', proj, '--skip', 'trivy,npm,regex']);
+  // keep the built-in regex engine on: gitleaks may not be installed (CI
+  // runners), which would leave the pipeline with nothing to find
+  const r = run(['ci', '--path', proj, '--skip', 'trivy,npm']);
   assert.strictEqual(r.status, 1);
 });
 
@@ -153,7 +173,7 @@ test('--fail-on overrides secflow.yml failOn and blocks', () => {
 });
 
 test('install-hook writes executable pre-commit', () => {
-  spawnSync('git', ['init', '-q'], { cwd: proj });
+  git(['init', '-q'], { cwd: proj });
   const r = run(['install-hook', '--path', proj]);
   assert.strictEqual(r.status, 0);
   const hook = path.join(proj, '.git', 'hooks', 'pre-commit');
@@ -315,7 +335,7 @@ test('npm audit reports EVERY vuln (no dedupe collapse), high blocks CI', () => 
   const binDir = path.join(dir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   shim(binDir, 'npm', `#!/bin/sh\ncat >&2 <<'EOF'\n[secflow] fake npm\nEOF\necho '${FAKE_NPM_AUDIT_MULTI.replace(/'/g, "'\\''")}'\nexit 1\n`);
-  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+  const env = { ...gitSafeEnv(), SECFLOW_NO_NETWORK: '1', PATH: `${binDir}:${process.env.PATH}` };
   const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy,regex', '--json'], { encoding: 'utf8', env });
   const out = JSON.parse(r.stdout);
   const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
@@ -370,7 +390,7 @@ test('ignoreVulns suppresses the listed advisory and its transitive chain, mixed
   const binDir = path.join(dir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   shim(binDir, 'npm', `#!/bin/sh\necho '${FAKE_NPM_AUDIT_CHAIN.replace(/'/g, "'\\''")}'\nexit 1\n`);
-  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+  const env = { ...gitSafeEnv(), SECFLOW_NO_NETWORK: '1', PATH: `${binDir}:${process.env.PATH}` };
   const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy', '--json'], { encoding: 'utf8', env });
   const out = JSON.parse(r.stdout);
   const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
@@ -391,7 +411,7 @@ test('ignoreVulns unknown advisory suppresses nothing', () => {
   const binDir = path.join(dir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   shim(binDir, 'npm', `#!/bin/sh\necho '${FAKE_NPM_AUDIT_CHAIN.replace(/'/g, "'\\''")}'\nexit 1\n`);
-  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+  const env = { ...gitSafeEnv(), SECFLOW_NO_NETWORK: '1', PATH: `${binDir}:${process.env.PATH}` };
   const r = spawnSync('node', [BIN, 'scan', '--path', dir, '--skip', 'gitleaks,trivy', '--json'], { encoding: 'utf8', env });
   const out = JSON.parse(r.stdout);
   const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
@@ -479,6 +499,636 @@ test('baseline: saves snapshot and scan --baseline subtracts it', () => {
   r = run(['baseline', '--path', p10, '--clear']);
   assert.strictEqual(r.status, 0);
   assert.ok(!fs.existsSync(path.join(p10, '.secflow', 'baseline.json')), 'baseline file should be removed');
+});
+
+// ==========================================================================
+// advisory engine — GitHub repository advisories + OSV (mock HTTP server)
+// ==========================================================================
+
+const secflow = require(BIN);
+
+// The mock server is spawned as a child process (spawnSync blocks this process's
+// event loop, so an in-process server could never answer the CLI). It writes
+// its ephemeral port to a file the parent polls for.
+const MOCK_SERVER_SRC = String.raw`
+const fs = require('node:fs');
+const http = require('node:http');
+const cfg = JSON.parse(fs.readFileSync(process.env.MOCK_CONFIG, 'utf8'));
+const logPath = process.env.MOCK_LOG;
+function send(res, status, obj) {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+const server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => { body += c; });
+  req.on('end', () => {
+    if (logPath) fs.appendFileSync(logPath, req.method + ' ' + req.url + ' auth=' + (req.headers.authorization ? 'yes' : 'no') + '\n');
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const m = url.pathname.match(/^\/repos\/([^/]+)\/([^/]+)\/security-advisories$/);
+    if (m) {
+      const entry = (cfg.advisories || {})[m[1] + '/' + m[2]];
+      if (entry && entry.status) return send(res, entry.status, { message: 'mock error' });
+      return send(res, 200, entry || []);
+    }
+    if (url.pathname === '/v1/querybatch' && req.method === 'POST') {
+      let parsed = {};
+      try { parsed = JSON.parse(body || '{}'); } catch (e) {}
+      const queries = Array.isArray(parsed.queries) ? parsed.queries : [];
+      const results = queries.map((q) => {
+        const key = q.package.name + '@' + (q.version || '');
+        return { vulns: (cfg.osv || {})[key] || [] };
+      });
+      return send(res, 200, { results });
+    }
+    const vm = url.pathname.match(/^\/v1\/vulns\/(.+)$/);
+    if (vm) {
+      const v = (cfg.vulns || {})[decodeURIComponent(vm[1])];
+      return v ? send(res, 200, v) : send(res, 404, { message: 'not found' });
+    }
+    const lm = url.pathname.match(/^\/(.+)\/latest$/);
+    if (lm) {
+      const meta = (cfg.registry || {})[decodeURIComponent(lm[1])];
+      return meta ? send(res, 200, meta) : send(res, 404, { message: 'not found' });
+    }
+    send(res, 404, { message: 'no route' });
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(process.env.MOCK_PORT_FILE, String(server.address().port));
+});
+`;
+
+function startMock(config) {
+  const dir = fs.mkdtempSync(path.join(tmp, 'mock-'));
+  const cfgPath = path.join(dir, 'config.json');
+  const logPath = path.join(dir, 'requests.log');
+  const portFile = path.join(dir, 'port.txt');
+  const scriptPath = path.join(dir, 'server.js');
+  fs.writeFileSync(cfgPath, JSON.stringify(config));
+  fs.writeFileSync(scriptPath, MOCK_SERVER_SRC);
+  const child = spawn('node', [scriptPath], {
+    env: { ...process.env, MOCK_CONFIG: cfgPath, MOCK_LOG: logPath, MOCK_PORT_FILE: portFile },
+    stdio: 'ignore',
+  });
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 8000;
+  while (!fs.existsSync(portFile) && Date.now() < deadline) Atomics.wait(sleeper, 0, 0, 50);
+  const port = fs.existsSync(portFile) ? Number(fs.readFileSync(portFile, 'utf8').trim()) : NaN;
+  if (!port) {
+    try { child.kill(); } catch {}
+    throw new Error('mock advisory server did not start');
+  }
+  const base = `http://127.0.0.1:${port}`;
+  return {
+    base,
+    // mock endpoints + explicit empty tokens/offline overrides
+    env: {
+      SECFLOW_NO_NETWORK: '',
+      SECFLOW_GITHUB_API: base,
+      SECFLOW_OSV_API: base,
+      SECFLOW_NPM_REGISTRY: base,
+      GITHUB_TOKEN: '',
+      GH_TOKEN: '',
+    },
+    log: () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''),
+    stop: () => { try { child.kill(); } catch {} },
+  };
+}
+
+const ADVISORY_YML = [
+  'engines:',
+  '  gitleaks: false',
+  '  trivy: false',
+  '  npmAudit: false',
+  '  advisory: true',
+  '  regex: false',
+  'failOn: critical, high',
+  '',
+].join('\n');
+
+const MOCK_ADV_CONFIG = {
+  advisories: {
+    'acme/mono': [
+      {
+        ghsa_id: 'GHSA-aaaa-1111-aaaa', cve_id: 'CVE-2026-1111', severity: 'high',
+        summary: 'lib-a: range boundary advisory',
+        html_url: 'https://github.com/acme/mono/security/advisories/GHSA-aaaa-1111-aaaa',
+        withdrawn_at: null, identifiers: [{ type: 'GHSA', value: 'GHSA-aaaa-1111-aaaa' }],
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0, < 1.2.0', patched_versions: '1.2.0' },
+        ],
+      },
+      {
+        ghsa_id: 'GHSA-with-drawn-0001', severity: 'critical', summary: 'withdrawn advisory',
+        withdrawn_at: '2026-01-01T00:00:00Z', html_url: '',
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0', patched_versions: '' },
+        ],
+      },
+      {
+        ghsa_id: 'GHSA-other-pkg-0001', severity: 'critical', summary: 'different package', withdrawn_at: null,
+        html_url: '',
+        vulnerabilities: [
+          { package: { ecosystem: 'npm', name: 'lib-z' }, vulnerable_version_range: '*', patched_versions: '' },
+          { package: { ecosystem: 'pypi', name: 'lib-a' }, vulnerable_version_range: '*', patched_versions: '' },
+        ],
+      },
+    ],
+    'acme/scoped': [
+      {
+        ghsa_id: 'GHSA-cccc-2222-cccc', cve_id: 'CVE-2026-2222', severity: 'critical',
+        summary: 'scoped critical advisory', withdrawn_at: null,
+        html_url: 'https://github.com/acme/scoped/security/advisories/GHSA-cccc-2222-cccc',
+        vulnerabilities: [
+          // real repo advisories publish every fixed line in one comma-separated string
+          { package: { ecosystem: 'npm', name: '@acme/scoped' }, vulnerable_version_range: '>= 2.0.0, < 2.5.0', patched_versions: '14.2.35, 15.0.7, 16.0.10' },
+        ],
+      },
+    ],
+    'acme/dev-lib': [
+      {
+        ghsa_id: 'GHSA-dddd-3333-dddd', severity: 'medium', summary: 'dev dep hyphen range', withdrawn_at: null,
+        html_url: 'https://github.com/acme/dev-lib/security/advisories/GHSA-dddd-3333-dddd',
+        vulnerabilities: [
+          // legacy fixture: no patched_versions → first_patched_version fallback
+          { package: { ecosystem: 'npm', name: 'dev-lib' }, vulnerable_version_range: '0.5.0 - 0.5.1', first_patched_version: '0.5.2' },
+        ],
+      },
+    ],
+  },
+  registry: {
+    '@acme/scoped': { repository: { type: 'git', url: 'git@github.com:acme/scoped.git' } },
+    'dev-lib': { repository: 'github:acme/dev-lib' },
+  },
+  osv: {
+    'nested-lib@0.9.0': [
+      {
+        id: 'GHSA-osv9-9999-zzzz', summary: 'nested-lib OSV advisory', aliases: ['CVE-2026-99999'],
+        database_specific: { severity: 'HIGH' },
+        affected: [{ package: { ecosystem: 'npm', name: 'nested-lib' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.9.2' }] }] }],
+      },
+    ],
+    'lib-a@1.0.0': [
+      {
+        id: 'GHSA-aaaa-1111-aaaa', summary: 'lib-a: range boundary advisory', aliases: ['CVE-2026-1111'],
+        database_specific: { severity: 'HIGH' },
+        affected: [{ package: { ecosystem: 'npm', name: 'lib-a' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '1.0.0' }, { fixed: '1.2.0' }] }] }],
+      },
+    ],
+    'dev-lib@0.5.1': [
+      {
+        id: 'CVE-2026-5555', summary: 'dev-lib cvss-only advisory',
+        severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }],
+        affected: [{ package: { ecosystem: 'npm', name: 'dev-lib' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '0.5.2' }] }] }],
+      },
+    ],
+    'hydrate-lib@3.1.4': [
+      { id: 'GHSA-hydr-aaaa-bbbb', modified: '2026-12-20T00:00:00Z' }, // id only → needs /v1/vulns/<id>
+    ],
+  },
+  vulns: {
+    'GHSA-hydr-aaaa-bbbb': {
+      id: 'GHSA-hydr-aaaa-bbbb', summary: 'hydrated advisory', aliases: ['CVE-2026-7777'],
+      database_specific: { severity: 'CRITICAL' },
+      affected: [{ package: { ecosystem: 'npm', name: 'hydrate-lib' }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '3.1.5' }] }] }],
+    },
+  },
+};
+
+function writeJson(p, obj) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(obj, null, 2));
+}
+
+// Project fixture: direct deps (incl. a devDependency, a scoped dep resolved via
+// the npm registry and a `file:` spec) + lockfile with nested transitive deps.
+const advProj = path.join(tmp, 'advisory-basic');
+fs.mkdirSync(advProj, { recursive: true });
+fs.writeFileSync(path.join(advProj, 'secflow.yml'), ADVISORY_YML);
+writeJson(path.join(advProj, 'package.json'), {
+  name: 'adv-demo', version: '1.0.0',
+  dependencies: { 'lib-a': '^1.0.0', 'lib-b': '^1.2.0', '@acme/scoped': '^2.0.0', 'linked-lib': 'file:../linked-lib' },
+  devDependencies: { 'dev-lib': '^0.5.0' },
+});
+writeJson(path.join(advProj, 'package-lock.json'), {
+  name: 'adv-demo', lockfileVersion: 3,
+  packages: {
+    '': { name: 'adv-demo', version: '1.0.0' },
+    'node_modules/lib-a': { version: '1.0.0' },
+    'node_modules/lib-b': { version: '1.2.0' },
+    'node_modules/@acme/scoped': { version: '2.1.0' },
+    'node_modules/dev-lib': { version: '0.5.1', dev: true },
+    'node_modules/dev-lib/node_modules/nested-lib': { version: '0.9.0', dev: true },
+    'node_modules/hydrate-lib': { version: '3.1.4' },
+    'node_modules/linked-lib': { version: '1.0.0', link: true },
+  },
+});
+writeJson(path.join(advProj, 'node_modules/lib-a/package.json'), { name: 'lib-a', version: '1.0.0', repository: { type: 'git', url: 'git+https://github.com/acme/mono.git' } });
+writeJson(path.join(advProj, 'node_modules/lib-b/package.json'), { name: 'lib-b', version: '1.2.0', repository: 'https://github.com/acme/mono' });
+
+// ---------- advisory engine: unit-level (exported helpers) ----------
+
+test('semver: comparator boundaries (16.4.6 vs >= 16.0.0, < 16.5.2)', () => {
+  assert.strictEqual(secflow.satisfiesRange('16.4.6', '>= 16.0.0, < 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.5.2', '>= 16.0.0, < 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.0.0', '>= 16.0.0, < 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('15.5.99', '>= 16.0.0, < 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.2', '< 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.1', '< 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0', '>= 1.0.0, < 1.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.2.0', '>= 1.0.0, < 1.2.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.1.9', '>= 1.0.0, < 1.2.0'), true);
+  // the range GitHub actually publishes for the 8 next.js advisories
+  assert.strictEqual(secflow.satisfiesRange('16.4.6', '>= 16.0.0, <= 16.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.5.1', '>= 16.0.0, <= 16.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.5.2', '>= 16.0.0, <= 16.5.1'), false);
+  // whitespace AND (no comma), space-separated operators, `and`, `=>` typo, `v` prefix
+  assert.strictEqual(secflow.satisfiesRange('16.4.0', '>= 16.0.0 < 16.5.2'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.6.0', '>= 16.0.0 < 16.5.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.4.0', '> 16.0.0 <= 16.4.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.0.0', '> 16.0.0 <= 16.4.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('15.1.0', '>15.0.4 and <15.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('11.1.4', '=> 11.1.4 < 12.3.5'), true);
+  assert.strictEqual(secflow.satisfiesRange('12.2.0', '>= v12.2.0 < 15.5.16'), true);
+});
+
+test('semver: OR, tilde, caret, x-ranges and hyphen ranges', () => {
+  const or = '>= 16.0.0, <= 16.5.1 || >= 15.5.0, <= 15.5.29';
+  assert.strictEqual(secflow.satisfiesRange('16.4.6', or), true);
+  assert.strictEqual(secflow.satisfiesRange('15.5.29', or), true);
+  assert.strictEqual(secflow.satisfiesRange('14.0.0', or), false);
+  assert.strictEqual(secflow.satisfiesRange('1.2.3', '~1.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.2.9', '~1.2.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.3.0', '~1.2.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.9.0', '^1.2.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('2.0.0', '^1.2.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('0.2.9', '^0.2.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.3.0', '^0.2.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('0.0.3', '^0.0.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.0.4', '^0.0.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.9', '16.x'), true);
+  assert.strictEqual(secflow.satisfiesRange('17.0.0', '16.x'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.3', '16.5.x'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.6.0', '16.5.x'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.5.0', '16.5'), true);
+  assert.strictEqual(secflow.satisfiesRange('16.4.0', '16.5'), false);
+  assert.strictEqual(secflow.satisfiesRange('9.9.9', '*'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.5.1', '0.5.0 - 0.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.5.0', '0.5.0 - 0.5.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('0.5.2', '0.5.0 - 0.5.1'), false);
+  assert.strictEqual(secflow.satisfiesRange('0.4.9', '0.5.0 - 0.5.1'), false);
+  assert.strictEqual(secflow.satisfiesRange('2.3.4', '1.2.3 - 2.3'), true);
+  assert.strictEqual(secflow.satisfiesRange('2.4.0', '1.2.3 - 2.3'), false);
+  assert.strictEqual(secflow.satisfiesRange('16.0.0', '15.0.0 - 15.4.4'), false);
+  assert.strictEqual(secflow.satisfiesRange('15.4.4', '15.0.0 - 15.4.4'), true);
+});
+
+test('semver: prerelease ordering and unparseable input', () => {
+  assert.strictEqual(secflow.satisfiesRange('15.0.0-canary.0', '15.0.0-canary.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('15.0.0', '15.0.0-canary.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('15.0.0-canary.1', '>= 14.3.0-canary.77'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0-beta.2', '>= 1.0.0-beta.1'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0-beta.1', '>= 1.0.0-beta.2'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0-beta.1', '< 1.0.0'), true);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0', '< 1.0.0-0'), false);
+  assert.strictEqual(secflow.compareVersions(secflow.parseVersion('1.0.0-alpha.10'), secflow.parseVersion('1.0.0-alpha.2')), 1);
+  assert.strictEqual(secflow.satisfiesRange('not-a-version', '>= 1.0.0'), false);
+  assert.strictEqual(secflow.satisfiesRange('1.0.0', '>= 16.3.?'), false); // x/`?` wildcard never throws
+  assert.strictEqual(typeof secflow.satisfiesRange('16.3.2', '< 16.3.?'), 'boolean');
+});
+
+test('repo slug normalization for every npm repository form', () => {
+  const slug = secflow.normalizeRepoSlug;
+  assert.strictEqual(slug('git+https://github.com/acme/lib-a.git'), 'acme/lib-a');
+  assert.strictEqual(slug('https://github.com/acme/lib-b'), 'acme/lib-b');
+  assert.strictEqual(slug('git://github.com/acme/lib-c.git'), 'acme/lib-c');
+  assert.strictEqual(slug('git@github.com:acme/lib-d.git'), 'acme/lib-d');
+  assert.strictEqual(slug('github:acme/lib-e'), 'acme/lib-e');
+  assert.strictEqual(slug('acme/lib-f'), 'acme/lib-f');
+  assert.strictEqual(slug({ type: 'git', url: 'git+https://github.com/acme/lib-g.git' }), 'acme/lib-g');
+  assert.strictEqual(slug('https://github.com/vercel/next.js/tree/main'), 'vercel/next.js');
+  assert.strictEqual(slug('ssh://git@github.com/acme/lib-h.git'), 'acme/lib-h');
+  assert.strictEqual(slug('https://gitlab.com/acme/lib-i'), null);
+  assert.strictEqual(slug(''), null);
+  assert.strictEqual(slug(undefined), null);
+});
+
+test('severity mapping: critical/high pass through, rest → warning', () => {
+  const m = secflow.mapAdvisorySeverity;
+  assert.strictEqual(m('critical'), 'critical');
+  assert.strictEqual(m('HIGH'), 'high');
+  assert.strictEqual(m('medium'), 'warning');
+  assert.strictEqual(m('moderate'), 'warning');
+  assert.strictEqual(m('low'), 'warning');
+  assert.strictEqual(m(undefined), 'warning');
+  assert.strictEqual(secflow.cvssV3BaseScore('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'), 9.8);
+  assert.strictEqual(secflow.cvssV3BaseScore('CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H'), 6.5);
+  assert.strictEqual(secflow.osvSeverity({ database_specific: { severity: 'CRITICAL' } }).severity, 'critical');
+  assert.strictEqual(secflow.osvSeverity({ database_specific: { severity: 'MODERATE' } }).severity, 'warning');
+  assert.strictEqual(secflow.osvSeverity({ severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' }] }).severity, 'critical');
+  assert.strictEqual(secflow.osvSeverity({ severity: [{ type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:H' }] }).severity, 'warning');
+  assert.strictEqual(secflow.osvSeverity({ severity: [{ type: 'CVSS_V3', score: '9.1' }] }).severity, 'critical');
+  assert.strictEqual(secflow.osvSeverity({}).severity, 'warning');
+});
+
+// ---------- advisory engine: end-to-end against the mock server ----------
+
+test('advisory: reports GitHub repo + OSV + hydrated advisories, dedupes, caches repos', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const r = run(['scan', '--path', advProj, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    const rules = adv.map(f => f.rule).sort();
+
+    // expected: 1 lib-a GH repo advisory, 1 scoped GH advisory (registry fallback +
+    // git@ slug), 1 dev-lib GH advisory (registry fallback + github: slug),
+    // 1 nested-lib OSV advisory, 1 dev-lib CVSS-only OSV advisory, 1 hydrated OSV advisory
+    assert.strictEqual(adv.length, 6, `expected 6 advisory findings, got ${adv.length}: ${JSON.stringify(rules)}`);
+
+    const a = adv.find(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa:'));
+    assert.ok(a, 'lib-a GH advisory missing');
+    assert.strictEqual(a.severity, 'high');
+    assert.strictEqual(a.file, 'package.json');
+    assert.strictEqual(a.line, 0);
+    assert.strictEqual(a.match, 'lib-a@1.0.0');
+    assert.ok(a.message.includes('fixed in 1.2.0'), `message should carry fixed version: ${a.message}`);
+    assert.ok(a.message.includes('https://github.com/acme/mono/security/advisories/GHSA-aaaa-1111-aaaa'), 'message should carry advisory html_url');
+    // repo-source + OSV-source of the same GHSA collapsed to one finding
+    assert.strictEqual(adv.filter(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa:')).length, 1, 'GHSA-aaaa duplicated across sources');
+
+    const scoped = adv.find(f => f.rule.startsWith('GHSA-cccc-2222-cccc:'));
+    assert.ok(scoped, 'scoped package advisory missing (registry fallback + git@ slug)');
+    assert.strictEqual(scoped.severity, 'critical');
+    assert.strictEqual(scoped.match, '@acme/scoped@2.1.0');
+    assert.ok(scoped.message.includes('fixed in 14.2.35, 15.0.7, 16.0.10'), `multi-version patched_versions must be printed verbatim: ${scoped.message}`);
+
+    const dev = adv.find(f => f.rule.startsWith('GHSA-dddd-3333-dddd:'));
+    assert.ok(dev, 'devDependency advisory missing (hyphen range)');
+    assert.strictEqual(dev.severity, 'warning');
+    assert.strictEqual(dev.match, 'dev-lib@0.5.1');
+    // no patched_versions on this fixture → legacy first_patched_version fallback
+    assert.ok(dev.message.includes('fixed in 0.5.2'), `first_patched_version fallback must still print: ${dev.message}`);
+
+    const osvNested = adv.find(f => f.rule.startsWith('GHSA-osv9-9999-zzzz:'));
+    assert.ok(osvNested, 'OSV transitive advisory missing');
+    assert.strictEqual(osvNested.severity, 'high');
+    assert.strictEqual(osvNested.match, 'nested-lib@0.9.0');
+    assert.ok(osvNested.message.includes('fixed in 0.9.2'), `OSV fixed version missing: ${osvNested.message}`);
+
+    const cvssOnly = adv.find(f => f.rule.startsWith('CVE-2026-5555:'));
+    assert.ok(cvssOnly, 'CVSS-only OSV advisory missing');
+    assert.strictEqual(cvssOnly.severity, 'critical', 'CVSS 9.8 must map to critical');
+    assert.strictEqual(cvssOnly.match, 'dev-lib@0.5.1');
+
+    const hydrated = adv.find(f => f.rule.startsWith('GHSA-hydr-aaaa-bbbb:'));
+    assert.ok(hydrated, 'id-only OSV hit should be hydrated via /v1/vulns/<id>');
+    assert.strictEqual(hydrated.severity, 'critical');
+    assert.ok(hydrated.rule.includes('hydrated advisory'));
+    assert.ok(hydrated.message.includes('fixed in 3.1.5'));
+
+    // boundary: lib-b@1.2.0 is NOT in >= 1.0.0, < 1.2.0
+    assert.strictEqual(adv.some(f => f.match === 'lib-b@1.2.0'), false, 'lib-b@1.2.0 must not match >= 1.0.0, < 1.2.0');
+    // withdrawn advisory, other-package / non-npm vulnerabilities ignored
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-with-drawn-0001')), false, 'withdrawn advisory must be skipped');
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-other-pkg-0001')), false, 'other package advisory must be skipped');
+    // `file:` spec and `link` lock entries are ignored, never fetched
+    assert.ok(!mock.log().includes('linked-lib'), 'linked-lib (file: spec) must not be looked up');
+
+    // per-repo cache: lib-a and lib-b share acme/mono → one request
+    const reqs = mock.log().split('\n').filter(Boolean);
+    assert.strictEqual(reqs.filter(x => x.startsWith('GET /repos/acme/mono/security-advisories')).length, 1, `acme/mono fetched more than once:\n${mock.log()}`);
+    assert.strictEqual(reqs.filter(x => x.includes('/security-advisories')).length, 3, `expected 3 repo advisory fetches:\n${mock.log()}`);
+    assert.ok(reqs.some(x => x.startsWith('GET /@acme/scoped/latest')), 'registry fallback for @acme/scoped missing');
+    assert.ok(reqs.some(x => x.startsWith('GET /dev-lib/latest')), 'registry fallback for dev-lib missing');
+    assert.ok(reqs.every(x => x.endsWith('auth=no')), `no token set, yet Authorization was sent:\n${mock.log()}`);
+    assert.ok(reqs.some(x => x.startsWith('POST /v1/querybatch')), 'OSV batch not called');
+    assert.ok(reqs.some(x => x.startsWith('GET /v1/vulns/GHSA-hydr-aaaa-bbbb')), 'OSV detail lookup missing');
+
+    // high + critical block CI
+    assert.strictEqual(r.status, 1);
+    assert.deepStrictEqual(out.blocked, ['critical', 'high']);
+
+    // regression: the live repo-advisory API returns `patched_versions` (string),
+    // never `first_patched_version`. Fixture mirrors vercel/next.js (GHSA-7v27).
+    const regProj = path.join(tmp, 'advisory-next-regression');
+    fs.mkdirSync(regProj, { recursive: true });
+    fs.writeFileSync(path.join(regProj, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(regProj, 'package.json'), { name: 'next-reg', version: '1.0.0', dependencies: { next: '^16.4.6' } });
+    writeJson(path.join(regProj, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { name: 'next-reg', version: '1.0.0' }, 'node_modules/next': { version: '16.4.6' } } });
+    writeJson(path.join(regProj, 'node_modules/next/package.json'), { name: 'next', version: '16.4.6', repository: { type: 'git', url: 'git+https://github.com/vercel/next.js.git' } });
+    const regMock = startMock({
+      advisories: {
+        'vercel/next.js': [
+          {
+            ghsa_id: 'GHSA-7v27-pfr2-q832', cve_id: 'CVE-2026-154799', severity: 'high',
+            summary: 'Denial of service in self-hosted Next.js image optimization',
+            html_url: 'https://github.com/vercel/next.js/security/advisories/GHSA-7v27-pfr2-q832',
+            withdrawn_at: null,
+            identifiers: [{ type: 'GHSA', value: 'GHSA-7v27-pfr2-q832' }, { type: 'CVE', value: 'CVE-2026-154799' }],
+            vulnerabilities: [
+              // one advisory carries one entry per release line, each with its own range
+              { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 16.0.0, <= 16.5.1', patched_versions: '16.5.2' },
+              { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 15.5.0, <= 15.5.29', patched_versions: '15.5.31' },
+            ],
+          },
+          {
+            ghsa_id: 'GHSA-unpt-0000-0001', severity: 'high', summary: 'next: advisory with no fix yet',
+            html_url: '', withdrawn_at: null,
+            vulnerabilities: [
+              { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 16.0.0, <= 16.5.1', patched_versions: '' },
+            ],
+          },
+        ],
+      },
+      osv: {},
+    });
+    try {
+      const r2 = run(['scan', '--path', regProj, '--json'], { env: regMock.env });
+      const reg = JSON.parse(r2.stdout).findings.filter(f => f.engine === 'advisory');
+      assert.strictEqual(reg.length, 2, `expected 2 next advisories, got ${JSON.stringify(reg)}`);
+      const p1 = reg.find(f => f.rule.startsWith('GHSA-7v27-pfr2-q832:'));
+      assert.ok(p1, 'GHSA-7v27-pfr2-q832 missing');
+      assert.strictEqual(p1.match, 'next@16.4.6');
+      assert.ok(p1.message.includes('fixed in 16.5.2'), `GHSA-7v27-pfr2-q832 must print the patched_versions value: ${p1.message}`);
+      assert.ok(!p1.message.includes('fixed in none'), `patched advisory must never say "fixed in none": ${p1.message}`);
+      assert.ok(!p1.message.includes('15.5.31'), `must print the patched version of the matched range only: ${p1.message}`);
+      const unpatched = reg.find(f => f.rule.startsWith('GHSA-unpt-0000-0001:'));
+      assert.ok(unpatched, 'unpatched advisory missing');
+      assert.ok(unpatched.message.includes('fixed in none'), `empty patched_versions must print "fixed in none": ${unpatched.message}`);
+    } finally { regMock.stop(); }
+  } finally { mock.stop(); }
+});
+
+test('advisory: high-severity direct dep blocks --fail-on high, passes --fail-on critical', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const p = path.join(tmp, 'advisory-high');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'h', version: '1.0.0', dependencies: { 'lib-a': '^1.0.0' } });
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { version: '1.0.0' }, 'node_modules/lib-a': { version: '1.0.0' } } });
+    writeJson(path.join(p, 'node_modules/lib-a/package.json'), { name: 'lib-a', version: '1.0.0', repository: 'acme/mono' });
+
+    const r = run(['scan', '--path', p, '--fail-on', 'high', '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 1, `high finding must block --fail-on high, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.length, 1, `expected exactly 1 finding (GH + OSV deduped), got ${JSON.stringify(out.findings)}`);
+    assert.strictEqual(out.findings[0].engine, 'advisory');
+    assert.strictEqual(out.findings[0].severity, 'high');
+    assert.deepStrictEqual(out.blocked, ['high']);
+
+    const rc = run(['scan', '--path', p, '--fail-on', 'critical'], { env: mock.env });
+    assert.strictEqual(rc.status, 0, `high-only finding must not block --fail-on critical, got ${rc.status}`);
+  } finally { mock.stop(); }
+});
+
+test('advisory: deduped against an advisory npm audit already reported', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const p = path.join(tmp, 'advisory-npm-dedupe');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), [
+      'engines:', '  gitleaks: false', '  trivy: false', '  npmAudit: true', '  advisory: true', '  regex: false', 'failOn: critical, high', '',
+    ].join('\n'));
+    writeJson(path.join(p, 'package.json'), { name: 'd', version: '1.0.0', dependencies: { 'lib-a': '^1.0.0' } });
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { version: '1.0.0' }, 'node_modules/lib-a': { version: '1.0.0' } } });
+    writeJson(path.join(p, 'node_modules/lib-a/package.json'), { name: 'lib-a', version: '1.0.0', repository: 'acme/mono' });
+    const audit = JSON.stringify({
+      metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 1, critical: 0, total: 1 } },
+      vulnerabilities: {
+        'lib-a': {
+          name: 'lib-a', severity: 'high', isDirect: true, range: '1.0.0', fixAvailable: true, title: null,
+          via: [{ title: 'lib-a: range boundary advisory', severity: 'high', url: 'https://github.com/advisories/GHSA-aaaa-1111-aaaa' }],
+        },
+      },
+    }, null, 2);
+    const binDir = path.join(p, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    shim(binDir, 'npm', `#!/bin/sh\necho '${audit.replace(/'/g, "'\\''")}'\nexit 1\n`);
+    const env = { ...mock.env, PATH: `${binDir}:${process.env.PATH}` };
+
+    const r = run(['scan', '--path', p, '--json'], { env });
+    const out = JSON.parse(r.stdout);
+    const npmFindings = out.findings.filter(f => f.engine === 'npm-audit');
+    const advFindings = out.findings.filter(f => f.engine === 'advisory');
+    assert.strictEqual(npmFindings.length, 1, `expected 1 npm-audit finding, got ${npmFindings.length}`);
+    assert.strictEqual(advFindings.length, 0, `advisory already in npm audit must be deduped, got ${JSON.stringify(advFindings)}`);
+    // both sources still ran (the GH repo and OSV were queried, then filtered)
+    assert.ok(mock.log().includes('/repos/acme/mono/security-advisories'), 'GH repo not queried');
+    assert.ok(mock.log().includes('POST /v1/querybatch'), 'OSV not queried');
+  } finally { mock.stop(); }
+});
+
+test('advisory: ignoreVulns suppresses by GHSA id or its CVE alias', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const p = path.join(tmp, 'advisory-ignore');
+    fs.cpSync(advProj, p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), [
+      'engines:', '  gitleaks: false', '  trivy: false', '  npmAudit: false', '  advisory: true', '  regex: false',
+      'failOn: critical, high',
+      'ignoreVulns: CVE-2026-1111, GHSA-cccc-2222-cccc',
+      '',
+    ].join('\n'));
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    // GHSA-aaaa is ignored via its CVE id, GHSA-cccc via its GHSA id
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa')), false, 'GHSA-aaaa should be ignored via CVE-2026-1111');
+    assert.strictEqual(adv.some(f => f.rule.startsWith('GHSA-cccc-2222-cccc')), false, 'GHSA-cccc should be ignored by GHSA id');
+    assert.strictEqual(adv.length, 4, `expected the other 4 advisory findings, got ${JSON.stringify(adv.map(f => f.rule))}`);
+    assert.ok(adv.some(f => f.rule.startsWith('GHSA-dddd-3333-dddd')));
+    assert.ok(adv.some(f => f.rule.startsWith('GHSA-osv9-9999-zzzz')));
+  } finally { mock.stop(); }
+});
+
+test('advisory: --skip advisory disables it; --skip npm does not', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const skipped = run(['scan', '--path', advProj, '--skip', 'advisory', '--json'], { env: mock.env });
+    const outSkipped = JSON.parse(skipped.stdout);
+    assert.strictEqual(outSkipped.findings.filter(f => f.engine === 'advisory').length, 0, '--skip advisory must report nothing');
+    assert.strictEqual(skipped.status, 0, `--skip advisory should exit 0, got ${skipped.status}`);
+    assert.strictEqual(mock.log().trim(), '', `--skip advisory must not make network calls:\n${mock.log()}`);
+
+    // npm skipped but advisory still runs (separate engine + separate skip key)
+    const p = path.join(tmp, 'advisory-skip-npm');
+    fs.mkdirSync(p, { recursive: true });
+    fs.cpSync(advProj, p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), [
+      'engines:', '  gitleaks: false', '  trivy: false', '  npmAudit: true', '  advisory: true', '  regex: false', 'failOn: critical, high', '',
+    ].join('\n'));
+    const r = run(['scan', '--path', p, '--skip', 'npm', '--json'], { env: mock.env });
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'npm-audit').length, 0, 'npm should be skipped');
+    assert.ok(out.findings.filter(f => f.engine === 'advisory').length > 0, '--skip npm alone must not disable the advisory engine');
+  } finally { mock.stop(); }
+});
+
+test('advisory: SECFLOW_NO_NETWORK=1 disables every network call', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const r = run(['scan', '--path', advProj, '--json'], { env: { ...mock.env, SECFLOW_NO_NETWORK: '1' } });
+    const out = JSON.parse(r.stdout);
+    assert.strictEqual(out.findings.filter(f => f.engine === 'advisory').length, 0, 'offline mode must skip the advisory engine');
+    assert.strictEqual(r.status, 0);
+    assert.strictEqual(mock.log().trim(), '', `offline mode made network calls:\n${mock.log()}`);
+    assert.ok(r.stderr.includes('advisory: skipped'), `expected skip note on stderr: ${r.stderr.slice(0, 200)}`);
+    // and the default run() helper (offline) never reaches the network either
+    assert.strictEqual(run(['scan', '--path', advProj, '--skip', 'advisory,regex', '--json']).status, 0);
+  } finally { mock.stop(); }
+});
+
+test('advisory: GitHub 403 rate limit warns once and continues with other repos', () => {
+  const cfg = JSON.parse(JSON.stringify(MOCK_ADV_CONFIG));
+  cfg.advisories['acme/mono'] = { status: 403 };
+  const mock = startMock(cfg);
+  try {
+    const r = run(['scan', '--path', advProj, '--json'], { env: mock.env });
+    assert.ok(r.status === 0 || r.status === 1, `scan must not crash on 403, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    assert.ok(/warn: advisory: GitHub rate-limited \(403\) for acme\/mono/.test(r.stderr), `missing rate-limit warning: ${r.stderr.slice(0, 400)}`);
+    assert.ok(!r.stderr.includes('error:'), `scan threw on 403: ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    const adv = out.findings.filter(f => f.engine === 'advisory');
+    // the rate-limited repo contributes nothing; the same GHSA still arrives via OSV
+    const la = adv.find(f => f.rule.startsWith('GHSA-aaaa-1111-aaaa'));
+    assert.ok(la && la.message.startsWith('OSV advisory'), `rate-limited repo must not contribute a GitHub-sourced finding: ${JSON.stringify(la)}`);
+    assert.ok(adv.some(f => f.rule.startsWith('GHSA-cccc-2222-cccc')), 'other repos must still be scanned');
+    assert.strictEqual(mock.log().split('\n').filter(x => x.startsWith('GET /repos/acme/mono/')).length, 1, 'rate-limited repo should be attempted once (cached)');
+  } finally { mock.stop(); }
+});
+
+test('advisory: GITHUB_TOKEN is sent as Bearer and never logged', () => {
+  const mock = startMock(MOCK_ADV_CONFIG);
+  try {
+    const token = 'mock-token-abc123';
+    const r = run(['scan', '--path', advProj, '--json'], { env: { ...mock.env, GITHUB_TOKEN: token } });
+    assert.strictEqual(mock.log().includes('auth=yes'), true, 'Authorization header was not sent');
+    assert.strictEqual(mock.log().includes(token), false, 'token leaked into the request log');
+    assert.strictEqual(r.stdout.includes(token), false, 'token leaked into stdout');
+    assert.strictEqual(r.stderr.includes(token), false, 'token leaked into stderr');
+  } finally { mock.stop(); }
+});
+
+test('advisory: OSV batch is chunked at 1000 queries', () => {
+  const mock = startMock({ osv: {}, advisories: {} });
+  try {
+    const p = path.join(tmp, 'advisory-chunks');
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(p, 'package.json'), { name: 'c', version: '1.0.0' });
+    const packages = { '': { name: 'c', version: '1.0.0' } };
+    for (let i = 0; i < 1005; i++) packages[`node_modules/pkg-${i}`] = { version: '1.0.0' };
+    writeJson(path.join(p, 'package-lock.json'), { lockfileVersion: 3, packages });
+
+    const r = run(['scan', '--path', p, '--json'], { env: mock.env });
+    assert.strictEqual(r.status, 0, `expected clean scan, got ${r.status}: ${r.stderr.slice(0, 300)}`);
+    const batches = mock.log().split('\n').filter(x => x.startsWith('POST /v1/querybatch'));
+    assert.strictEqual(batches.length, 2, `expected 2 chunks for 1005 packages, got ${batches.length}:\n${mock.log()}`);
+  } finally { mock.stop(); }
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

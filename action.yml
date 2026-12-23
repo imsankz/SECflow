@@ -1,18 +1,22 @@
 name: 'SECflow'
-description: 'Zero-cost security scan — gitleaks + trivy + npm audit + regex. Uploads .secflow report.'
+description: 'Zero-cost security scan — gitleaks + trivy + npm audit + advisory engine (GitHub security advisories + OSV) + regex. Uploads .secflow report.'
 inputs:
   fail-on:
     description: 'Comma-separated severities that block the job (critical,high,warning,info)'
     required: false
     default: 'critical,high'
   skip:
-    description: 'Engines to skip (gitleaks,trivy,npm,regex)'
+    description: 'Engines to skip (gitleaks,trivy,npm,advisory,regex)'
     required: false
     default: ''
   path:
     description: 'Directory to scan'
     required: false
     default: '.'
+  github-token:
+    description: 'GitHub token for the advisory engine (higher API rate limits; advisories on private repos). Defaults to the workflow token.'
+    required: false
+    default: ${{ github.token }}
 runs:
   using: 'composite'
   steps:
@@ -41,6 +45,7 @@ runs:
         node "$GITHUB_ACTION_PATH/bin/secflow.js" scan --fail-on "${{ inputs.fail-on }}" --skip "${{ inputs.skip }}"
       env:
         GITHUB_ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
 
     - name: Upload report artifact
       if: always()

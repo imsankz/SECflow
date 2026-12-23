@@ -27,7 +27,7 @@ const VERSION = (() => {
 })();
 
 const DEFAULT_CONFIG = {
-  engines: { gitleaks: true, trivy: false, npmAudit: true, regex: true },
+  engines: { gitleaks: true, trivy: false, npmAudit: true, advisory: true, regex: true },
   failOn: ['critical', 'high'], // CI blocks on these
   excludePaths: ['node_modules', '.git', 'dist', 'build', '.next', 'vendor', 'package-lock.json'],
   ignoreVulns: [], // advisory IDs (GHSA-…/CVE-…) accepted and excluded from npm-audit findings
@@ -144,15 +144,27 @@ async function scanGitleaks(dir, cfg, findings) {
   }
 }
 
+// GHSA ids npm audit already reported — the advisory engine skips these so the
+// same advisory is never listed twice (npm audit's `via[].url` carries the id).
+const npmAuditAdvisoryIds = new Set();
+
 async function scanNpmAudit(dir, cfg, findings) {
   if (!cfg.engines.npmAudit) return;
   if (!fs.existsSync(path.join(dir, 'package.json'))) return;
   log('scan: npm audit (dependencies)');
+  npmAuditAdvisoryIds.clear();
   const r = run('npm', ['audit', '--json'], { cwd: dir });
   if (r.status === 0) return; // no vulns
   let data;
   try { data = JSON.parse(r.stdout); } catch { log('warn: npm audit output unparseable'); return; }
   const vulns = data.vulnerabilities || {};
+  for (const v of Object.values(vulns)) {
+    for (const x of (Array.isArray(v && v.via) ? v.via : [])) {
+      if (!x || typeof x !== 'object' || typeof x.url !== 'string') continue;
+      const m = x.url.match(/(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})/i);
+      if (m) npmAuditAdvisoryIds.add(m[1].toUpperCase());
+    }
+  }
   // ignoreVulns: advisory IDs accepted by the repo owner. An entry is
   // suppressed when EVERY advisory feeding it is suppressed — directly
   // listed IDs, or a via-reference to an already-suppressed package
@@ -299,6 +311,613 @@ function scanRegex(dir, cfg, findings) {
   walk(dir);
 }
 
+// ---------- advisory engine (GitHub repo security advisories + OSV) ----------
+//
+// npm audit's database lags fresh advisories: a repo can publish a GHSA that
+// npm audit and OSV have not ingested yet (e.g. next@16.4.6 was hit by 8
+// advisories published 2026-12-15, none of them reported by `npm audit --json`
+// or OSV /v1/query). Two zero-dependency, fetch-only sources close the gap:
+//   A. GET /repos/<owner>/<repo>/security-advisories — the authoritative
+//      same-day feed for each DIRECT dep's own repository.
+//   B. POST /v1/querybatch — OSV for ALL locked packages (transitive + dev).
+// Findings are deduped internally, against npm-audit's findings, and honour
+// cfg.ignoreVulns.
+
+const ADVISORY_TIMEOUT_MS = 8000;
+const MAX_OSV_DETAIL_LOOKUPS = 250; // OSV querybatch returns ids only; cap hydrations
+
+// SECflow severities are critical|high|warning|info — same mapping npm audit gets.
+function mapAdvisorySeverity(sev) {
+  const s = String(sev || '').toLowerCase();
+  if (s === 'critical') return 'critical';
+  if (s === 'high') return 'high';
+  return 'warning'; // medium / moderate / low / unknown
+}
+
+// ---- zero-dependency semver matcher (range syntax used by GHSA + OSV) ----
+
+function parseVersion(input) {
+  if (typeof input !== 'string') return null;
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(input.trim());
+  if (!m) return null;
+  return {
+    major: +m[1],
+    minor: m[2] === undefined ? 0 : +m[2],
+    patch: m[3] === undefined ? 0 : +m[3],
+    pre: m[4] ? m[4].split('.') : [],
+  };
+}
+
+// Like parseVersion but missing / x / * / ? components come back null so the
+// caller can tell `16` from `16.0.0` (x-ranges, ~, ^, hyphens).
+function parsePartialVersion(input) {
+  if (typeof input !== 'string') return null;
+  const m = /^v?(\d+|x|\*|\?)(?:\.(\d+|x|\*|\?))?(?:\.(\d+|x|\*|\?))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/i.exec(input.trim());
+  if (!m) return null;
+  const num = (s) => (s === undefined || /^(x|\*|\?)$/i.test(s) ? null : parseInt(s, 10));
+  return { major: num(m[1]), minor: num(m[2]), patch: num(m[3]), pre: m[4] ? m[4].split('.') : [] };
+}
+
+function comparePrereleaseId(a, b) {
+  const an = /^\d+$/.test(a), bn = /^\d+$/.test(b);
+  if (an && bn) return Math.sign(Number(a) - Number(b));
+  if (an) return -1; // numeric identifiers sort below alphanumeric ones
+  if (bn) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareVersions(a, b) {
+  for (const k of ['major', 'minor', 'patch']) {
+    if (a[k] !== b[k]) return a[k] < b[k] ? -1 : 1;
+  }
+  if (!a.pre.length && !b.pre.length) return 0;
+  if (!a.pre.length) return 1;  // a release sorts above any prerelease of it
+  if (!b.pre.length) return -1;
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+    if (a.pre[i] === undefined) return -1;
+    if (b.pre[i] === undefined) return 1;
+    const c = comparePrereleaseId(a.pre[i], b.pre[i]);
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
+const ver = (major, minor, patch, pre = []) => ({ major, minor, patch, pre });
+
+// Expand one comparator (`^1.2.3`, `>= 1.0.0`, `16.x`, `*`) into primitive
+// comparators that are ANDed together.
+function expandComparator(op, p) {
+  const { major, minor, patch, pre } = p;
+  const isAny = major === null;
+  switch (op) {
+    case '=': // bare version, x-range or `=`
+      if (isAny) return [{ op: 'any' }];
+      if (minor === null) return [{ op: '>=', version: ver(major, 0, 0) }, { op: '<', version: ver(major + 1, 0, 0) }];
+      if (patch === null) return [{ op: '>=', version: ver(major, minor, 0) }, { op: '<', version: ver(major, minor + 1, 0) }];
+      return [{ op: '=', version: ver(major, minor, patch, pre) }];
+    case '~': // patch-level changes
+      if (isAny) return [{ op: 'any' }];
+      if (minor === null) return [{ op: '>=', version: ver(major, 0, 0) }, { op: '<', version: ver(major + 1, 0, 0) }];
+      return [{ op: '>=', version: ver(major, minor, patch === null ? 0 : patch, pre) }, { op: '<', version: ver(major, minor + 1, 0) }];
+    case '^': { // compatible with: keep the left-most non-zero component
+      if (isAny) return [{ op: 'any' }];
+      const lo = ver(major, minor === null ? 0 : minor, patch === null ? 0 : patch, pre);
+      let hi;
+      if (major > 0) hi = ver(major + 1, 0, 0);
+      else if (minor === null) hi = ver(1, 0, 0);
+      else if (minor > 0) hi = ver(0, minor + 1, 0);
+      else if (patch === null) hi = ver(0, 1, 0);
+      else hi = ver(0, 0, patch + 1);
+      return [{ op: '>=', version: lo }, { op: '<', version: hi }];
+    }
+    case '>':
+      if (isAny) return [{ op: 'none' }];
+      if (minor === null) return [{ op: '>=', version: ver(major + 1, 0, 0) }];
+      if (patch === null) return [{ op: '>=', version: ver(major, minor + 1, 0) }];
+      return [{ op: '>', version: ver(major, minor, patch, pre) }];
+    case '>=':
+      if (isAny) return [{ op: 'any' }];
+      return [{ op: '>=', version: ver(major, minor === null ? 0 : minor, patch === null ? 0 : patch, pre) }];
+    case '<':
+      if (isAny) return [{ op: 'none' }];
+      return [{ op: '<', version: ver(major, minor === null ? 0 : minor, patch === null ? 0 : patch, pre) }];
+    case '<=':
+      if (isAny) return [{ op: 'any' }];
+      if (minor === null) return [{ op: '<', version: ver(major + 1, 0, 0) }];
+      if (patch === null) return [{ op: '<', version: ver(major, minor + 1, 0) }];
+      return [{ op: '<=', version: ver(major, minor, patch, pre) }];
+  }
+  return null;
+}
+
+// One OR-alternative ("`>= 16.0.0, < 16.5.2`", "`0.5.0 - 0.5.1`", "`16.x`") →
+// list of comparators that must ALL hold. Returns null when unparseable.
+function parseComparatorSet(alt) {
+  const comps = [];
+  const text = alt.trim();
+  if (!text) return comps;
+  // hyphen range: `1.2.3 - 2.3.4` (spaces around the dash; prerelease dashes stay intact)
+  const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(text);
+  if (hyphen) {
+    const lo = parsePartialVersion(hyphen[1]);
+    const hi = parsePartialVersion(hyphen[2]);
+    if (!lo || !hi) return null;
+    if (lo.major !== null) comps.push({ op: '>=', version: ver(lo.major, lo.minor === null ? 0 : lo.minor, lo.patch === null ? 0 : lo.patch, lo.pre) });
+    if (hi.major !== null) {
+      if (hi.minor === null) comps.push({ op: '<', version: ver(hi.major + 1, 0, 0) });
+      else if (hi.patch === null) comps.push({ op: '<', version: ver(hi.major, hi.minor + 1, 0) });
+      else comps.push({ op: '<=', version: ver(hi.major, hi.minor, hi.patch, hi.pre) });
+    }
+    return comps;
+  }
+  // commas and the `and` keyword separate comparators; so does whitespace
+  const tokens = text.replace(/,/g, ' ').replace(/\band\b/g, ' ').split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    let tok = tokens[i];
+    // GHSA ranges occasionally carry `=>` / `=<` typos
+    tok = tok.replace(/^=>/, '>=').replace(/^=</, '<=');
+    // operator separated from its version by a space: `> 16.0.0 <= 16.4.0`
+    if (/^(>=|<=|>|<|=|~|\^)$/.test(tok)) {
+      if (i + 1 >= tokens.length) return null;
+      tok += tokens[++i];
+    }
+    const m = /^(>=|<=|>|<|=|~|\^)?(.*)$/.exec(tok);
+    const partial = parsePartialVersion(m[2]);
+    if (!partial) return null;
+    const expanded = expandComparator(m[1] || '=', partial);
+    if (!expanded) return null;
+    comps.push(...expanded);
+  }
+  return comps;
+}
+
+function testComparator(v, c) {
+  if (c.op === 'any') return true;
+  if (c.op === 'none') return false;
+  const cmp = compareVersions(v, c.version);
+  switch (c.op) {
+    case '=': return cmp === 0;
+    case '>': return cmp > 0;
+    case '>=': return cmp >= 0;
+    case '<': return cmp < 0;
+    case '<=': return cmp <= 0;
+  }
+  return false;
+}
+
+// Does `version` satisfy the npm range `range`? Supports `||` OR, comma /
+// whitespace / `and` AND, comparators (>=, >, <=, <, =), bare versions, `~`,
+// `^`, x-ranges (`*`, `16.x`, `16.5`, `16.5.x`) and hyphen ranges.
+function satisfiesRange(version, range) {
+  const v = parseVersion(version);
+  if (!v) return false;
+  const raw = typeof range === 'string' ? range.trim() : '';
+  if (!raw) return true;
+  for (const alt of raw.split('||')) {
+    const comps = parseComparatorSet(alt);
+    if (!comps || !comps.length) continue;
+    if (comps.every(c => testComparator(v, c))) return true;
+  }
+  return false;
+}
+
+// ---- OSV severity / fixed-version helpers ----
+
+// CVSS v3.x base score from a vector string (OSV stores vectors, not numbers).
+function cvssV3BaseScore(vector) {
+  if (typeof vector !== 'string' || !/^CVSS:3\.[01]\//.test(vector.trim())) return null;
+  const parts = {};
+  for (const seg of vector.trim().split('/').slice(1)) {
+    const i = seg.indexOf(':');
+    if (i > 0) parts[seg.slice(0, i)] = seg.slice(i + 1);
+  }
+  const av = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 }[parts.AV];
+  const ac = { L: 0.77, H: 0.44 }[parts.AC];
+  const ui = { N: 0.85, R: 0.62 }[parts.UI];
+  const changed = parts.S === 'C';
+  const pr = parts.PR === 'N' ? 0.85
+    : parts.PR === 'L' ? (changed ? 0.68 : 0.62)
+    : parts.PR === 'H' ? (changed ? 0.5 : 0.27)
+    : undefined;
+  const conf = { H: 0.56, L: 0.22, N: 0 }[parts.C];
+  const integ = { H: 0.56, L: 0.22, N: 0 }[parts.I];
+  const avail = { H: 0.56, L: 0.22, N: 0 }[parts.A];
+  if ([av, ac, ui, pr, conf, integ, avail].some(x => x === undefined)) return null;
+  const iss = 1 - (1 - conf) * (1 - integ) * (1 - avail);
+  const impact = changed
+    ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15)
+    : 6.42 * iss;
+  if (impact <= 0) return 0;
+  const exploitability = 8.22 * av * ac * pr * ui;
+  const raw = changed ? Math.min(1.08 * (impact + exploitability), 10) : Math.min(impact + exploitability, 10);
+  return Math.ceil(raw * 10) / 10;
+}
+
+function cvssScore(v) {
+  let best = null;
+  for (const s of (Array.isArray(v.severity) ? v.severity : [])) {
+    if (!s) continue;
+    let score = null;
+    if (typeof s.score === 'number') score = s.score;
+    else if (typeof s.score === 'string') {
+      const trimmed = s.score.trim();
+      score = /^\d+(\.\d+)?$/.test(trimmed) ? parseFloat(trimmed) : cvssV3BaseScore(trimmed);
+    }
+    if (typeof score === 'number' && Number.isFinite(score) && (best === null || score > best)) best = score;
+  }
+  return best;
+}
+
+// database_specific.severity wins; otherwise derive from CVSS (>=9 critical,
+// >=7 high, else warning); otherwise warning.
+function osvSeverity(v) {
+  const raw = v.database_specific && typeof v.database_specific.severity === 'string'
+    ? v.database_specific.severity.toUpperCase() : '';
+  if (raw === 'CRITICAL') return { severity: 'critical', label: 'critical' };
+  if (raw === 'HIGH') return { severity: 'high', label: 'high' };
+  if (raw === 'MODERATE' || raw === 'MEDIUM' || raw === 'LOW') return { severity: 'warning', label: raw.toLowerCase() };
+  const score = cvssScore(v);
+  if (score !== null) {
+    if (score >= 9) return { severity: 'critical', label: `CVSS ${score}` };
+    if (score >= 7) return { severity: 'high', label: `CVSS ${score}` };
+    return { severity: 'warning', label: `CVSS ${score}` };
+  }
+  return { severity: 'warning', label: 'unknown' };
+}
+
+// Fixed version = last `fixed` event in the affected ranges for this package.
+function osvFixedVersion(v, name) {
+  let fixed = null;
+  for (const a of (Array.isArray(v.affected) ? v.affected : [])) {
+    const pkg = a && a.package;
+    if (pkg && pkg.ecosystem && pkg.ecosystem !== 'npm') continue;
+    if (pkg && pkg.name && name && pkg.name !== name) continue;
+    for (const range of (Array.isArray(a.ranges) ? a.ranges : [])) {
+      for (const ev of (Array.isArray(range.events) ? range.events : [])) {
+        if (ev && ev.fixed) fixed = ev.fixed;
+      }
+    }
+  }
+  return fixed;
+}
+
+// OSV querybatch only returns { id, modified } for each hit — details (summary,
+// severity, affected ranges, aliases) need one /v1/vulns/<id> lookup each.
+function osvHasDetails(v) {
+  return v.summary !== undefined || Array.isArray(v.affected) || Array.isArray(v.aliases)
+    || v.severity !== undefined || v.database_specific !== undefined;
+}
+
+// ---- repo slug / installed version resolution ----
+
+// Normalize `git+https://github.com/o/r.git`, `https://github.com/o/r`,
+// `git://github.com/o/r.git`, `git@github.com:o/r.git`, `github:o/r`, `o/r`
+// → `o/r`. Non-GitHub / unparseable repos return null.
+function normalizeRepoSlug(repo) {
+  let url = '';
+  if (typeof repo === 'string') url = repo;
+  else if (repo && typeof repo === 'object' && typeof repo.url === 'string') url = repo.url;
+  url = String(url || '').trim().replace(/[#?].*$/, '').replace(/\/+$/, '');
+  if (!url) return null;
+  let m = /^(?:github:)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(url);
+  if (m) return `${m[1]}/${m[2]}`;
+  m = /^(?:git\+)?(?:https?|git|ssh):\/\/(?:[^@/]+@)?(?:www\.)?github\.com[:/](.+)$/i.exec(url)
+    || /^git@github\.com:(.+)$/i.exec(url);
+  if (m) {
+    const parts = m[1].replace(/^\/+/, '').split('/').filter(Boolean);
+    if (parts.length >= 2) return `${parts[0]}/${parts[1].replace(/\.git$/i, '')}`;
+  }
+  return null;
+}
+
+// Installed version: package-lock v3 `packages["node_modules/<name>"].version`
+// (prefer the top-level hoisted entry, walk nested `node_modules/...` keys
+// too), falling back to node_modules/<name>/package.json.
+function resolveInstalledVersion(dir, name, lockPackages) {
+  const suffix = `node_modules/${name}`;
+  if (lockPackages) {
+    let nested = null;
+    for (const [key, entry] of Object.entries(lockPackages)) {
+      if (!entry || typeof entry !== 'object' || !entry.version) continue;
+      if (key === suffix) return entry.version;
+      if (!nested && key.endsWith(suffix)) nested = entry.version;
+    }
+    if (nested) return nested;
+  }
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', ...name.split('/'), 'package.json'), 'utf8'));
+    if (pkg && pkg.version) return pkg.version;
+  } catch { /* not installed */ }
+  return null;
+}
+
+async function fetchJson(url, opts = {}) {
+  const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(ADVISORY_TIMEOUT_MS) });
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+// Repository slug for a direct dep: local node_modules/<name>/package.json →
+// `repository`, else `<registry>/<name>/latest` → `repository`.
+async function resolveRepoSlug(dir, name, registryCache) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', ...name.split('/'), 'package.json'), 'utf8'));
+    const slug = normalizeRepoSlug(pkg && pkg.repository);
+    if (slug) return slug;
+  } catch { /* not installed locally */ }
+  if (!registryCache.has(name)) {
+    const base = process.env.SECFLOW_NPM_REGISTRY || 'https://registry.npmjs.org';
+    let slug = null;
+    try {
+      const meta = await fetchJson(`${base}/${name}/latest`);
+      slug = normalizeRepoSlug(meta && meta.repository);
+    } catch (e) {
+      log(`warn: advisory: npm registry lookup failed for ${name} (${(e && e.message) || e})`);
+    }
+    registryCache.set(name, slug);
+  }
+  return registryCache.get(name);
+}
+
+// Per-repo cache: each repository's advisory list is fetched once per run.
+function fetchRepoAdvisories(slug, cache) {
+  if (cache.has(slug)) return cache.get(slug);
+  const p = (async () => {
+    const base = process.env.SECFLOW_GITHUB_API || 'https://api.github.com';
+    const headers = { 'User-Agent': 'secflow', Accept: 'application/vnd.github+json' };
+    const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+    if (token) headers.Authorization = `Bearer ${token}`;
+    try {
+      const res = await fetch(`${base}/repos/${slug}/security-advisories?per_page=100`, {
+        headers,
+        signal: AbortSignal.timeout(ADVISORY_TIMEOUT_MS),
+      });
+      if (res.status === 403 || res.status === 429) {
+        log(`warn: advisory: GitHub rate-limited (${res.status}) for ${slug} — set GITHUB_TOKEN for higher limits`);
+        return [];
+      }
+      if (!res.ok) {
+        log(`warn: advisory: GitHub ${res.status} for ${slug}`);
+        return [];
+      }
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
+    } catch (e) {
+      log(`warn: advisory: GitHub fetch failed for ${slug} (${(e && e.message) || e})`);
+      return [];
+    }
+  })();
+  cache.set(slug, p);
+  return p;
+}
+
+// ---- OSV batch ----
+
+// Every locked package (transitive + dev): package-lock v3 `packages` entries
+// with a node_modules path and a version. `link` entries point at local paths.
+function lockedPackages(lockPackages) {
+  const out = new Map(); // `${name}@${version}` → { name, version }
+  for (const [key, entry] of Object.entries(lockPackages || {})) {
+    const idx = key.lastIndexOf('node_modules/');
+    if (idx < 0) continue; // "" (root project) etc.
+    if (!entry || typeof entry !== 'object' || !entry.version || entry.link) continue;
+    const name = key.slice(idx + 'node_modules/'.length);
+    if (!name || name.includes('node_modules/')) continue;
+    const version = entry.version;
+    if (!out.has(`${name}@${version}`)) out.set(`${name}@${version}`, { name, version });
+  }
+  return [...out.values()];
+}
+
+async function queryOsvBatch(pkgs) {
+  const base = process.env.SECFLOW_OSV_API || 'https://api.osv.dev';
+  const out = [];
+  for (let i = 0; i < pkgs.length; i += 1000) {
+    const chunk = pkgs.slice(i, i + 1000);
+    const queries = chunk.map(p => ({ package: { ecosystem: 'npm', name: p.name }, version: p.version }));
+    let results = [];
+    try {
+      const res = await fetch(`${base}/v1/querybatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'secflow' },
+        body: JSON.stringify({ queries }),
+        signal: AbortSignal.timeout(ADVISORY_TIMEOUT_MS),
+      });
+      if (!res.ok) { log(`warn: advisory: OSV ${res.status} — batch skipped`); continue; }
+      const data = await res.json();
+      results = Array.isArray(data && data.results) ? data.results : [];
+    } catch (e) {
+      log(`warn: advisory: OSV fetch failed (${(e && e.message) || e}) — batch skipped`);
+      continue;
+    }
+    // results[i] belongs to chunk[i]
+    for (let j = 0; j < chunk.length; j++) {
+      const r = results[j] || {};
+      out.push({ pkg: chunk[j], vulns: Array.isArray(r.vulns) ? r.vulns : [] });
+    }
+  }
+  return out;
+}
+
+async function fetchOsvVuln(id, cache) {
+  if (cache.has(id)) return cache.get(id);
+  const base = process.env.SECFLOW_OSV_API || 'https://api.osv.dev';
+  let v = null;
+  try {
+    v = await fetchJson(`${base}/v1/vulns/${encodeURIComponent(id)}`);
+  } catch (e) {
+    log(`warn: advisory: OSV lookup failed for ${id} (${(e && e.message) || e})`);
+  }
+  cache.set(id, v);
+  return v;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+// ---- finding ids / dedupe ----
+
+function advisoryIdsFromGithub(adv) {
+  const ids = [adv.ghsa_id, adv.cve_id];
+  for (const ident of (Array.isArray(adv.identifiers) ? adv.identifiers : [])) {
+    if (ident && typeof ident.value === 'string') ids.push(ident.value);
+  }
+  return ids.filter(Boolean);
+}
+
+// Stable identity for dedupe: prefer the GHSA id, else CVE, else whatever id
+// the source gave (OSV ids may be PYSEC-*/OSV-*, with aliases carrying GHSA/CVE).
+function advisoryAnchorId(ids) {
+  const norm = (ids || []).filter(Boolean).map(x => String(x).toUpperCase());
+  return norm.find(x => x.startsWith('GHSA-'))
+    || norm.find(x => x.startsWith('CVE-'))
+    || norm[0]
+    || '';
+}
+
+async function scanAdvisory(dir, cfg, findings) {
+  if (!cfg.engines.advisory) return;
+  if (!fs.existsSync(path.join(dir, 'package.json'))) return;
+  if (process.env.SECFLOW_NO_NETWORK === '1' || typeof fetch !== 'function') {
+    log('advisory: skipped (offline — SECFLOW_NO_NETWORK=1 or fetch unavailable)');
+    return;
+  }
+  let pkgJson;
+  try { pkgJson = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')); }
+  catch (e) { log(`warn: advisory: unreadable package.json (${e.message})`); return; }
+  let lock = null;
+  try { lock = JSON.parse(fs.readFileSync(path.join(dir, 'package-lock.json'), 'utf8')); } catch { /* no lockfile */ }
+  const lockPackages = lock && lock.packages && typeof lock.packages === 'object' ? lock.packages : null;
+
+  log('scan: advisory (GitHub repo advisories + OSV)');
+
+  const ignored = new Set((cfg.ignoreVulns || []).map(s => String(s).trim().toUpperCase()).filter(Boolean));
+  const seen = new Set(); // `${anchorId}|${name}@${version}`
+
+  const emit = ({ anchor, ids, name, version, severity, ruleId, summary, message }) => {
+    const norm = (ids || []).filter(Boolean).map(x => String(x).toUpperCase());
+    if (ignored.size && norm.some(id => ignored.has(id))) return;          // ignoreVulns
+    if (norm.some(id => npmAuditAdvisoryIds.has(id))) return;             // already reported by npm audit
+    const key = `${String(anchor || '').toUpperCase()}|${name}@${version}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    findings.push({
+      engine: 'advisory',
+      severity,
+      rule: `${ruleId}: ${summary || 'security advisory'}`.slice(0, 200),
+      file: 'package.json',
+      line: 0,
+      match: `${name}@${version}`,
+      message,
+    });
+  };
+
+  // ---- Source A: GitHub repository security advisories (direct deps) ----
+  const direct = new Map();
+  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const deps = pkgJson[section];
+    if (!deps || typeof deps !== 'object') continue;
+    for (const [name, spec] of Object.entries(deps)) {
+      if (direct.has(name)) continue;
+      if (typeof spec === 'string' && /^(file|link|workspace):/i.test(spec)) continue; // local-only spec
+      direct.set(name, spec);
+    }
+  }
+  const repoCache = new Map();
+  const registryCache = new Map();
+  for (const name of direct.keys()) {
+    const version = resolveInstalledVersion(dir, name, lockPackages);
+    if (!version) continue; // not installed / unresolvable
+    const slug = await resolveRepoSlug(dir, name, registryCache);
+    if (!slug) continue; // not a GitHub repo (or unknown)
+    const advisories = await fetchRepoAdvisories(slug, repoCache);
+    for (const adv of advisories) {
+      if (!adv || adv.withdrawn_at != null) continue;
+      const ids = advisoryIdsFromGithub(adv);
+      const ghsa = adv.ghsa_id || advisoryAnchorId(ids) || 'advisory';
+      let hit = null;
+      for (const vuln of (Array.isArray(adv.vulnerabilities) ? adv.vulnerabilities : [])) {
+        const pkg = vuln && vuln.package;
+        if (!pkg || pkg.ecosystem !== 'npm' || pkg.name !== name) continue;
+        if (!satisfiesRange(version, vuln.vulnerable_version_range)) continue;
+        hit = vuln;
+        break;
+      }
+      if (!hit) continue;
+      emit({
+        anchor: advisoryAnchorId(ids) || ghsa,
+        ids,
+        name,
+        version,
+        severity: mapAdvisorySeverity(adv.severity),
+        ruleId: ghsa,
+        summary: adv.summary,
+        message: `GitHub advisory ${ghsa} (${String(adv.severity || 'unknown').toLowerCase()}) affects ${name}@${version} (${hit.vulnerable_version_range}); fixed in ${hit.patched_versions || hit.first_patched_version || 'none'}. ${adv.html_url || ''}`.trim(),
+      });
+    }
+  }
+
+  // ---- Source B: OSV batch for all locked packages (transitive + dev) ----
+  const pkgs = lockedPackages(lockPackages);
+  if (!pkgs.length) return;
+  const results = await queryOsvBatch(pkgs);
+  const entries = [];
+  const needIds = new Set();
+  for (const { pkg, vulns } of results) {
+    for (const v of vulns) {
+      if (!v || !v.id) continue;
+      if (osvHasDetails(v)) entries.push({ pkg, vuln: v });
+      else needIds.add(v.id);
+    }
+  }
+  const toHydrate = [...needIds];
+  if (toHydrate.length) {
+    const capped = toHydrate.slice(0, MAX_OSV_DETAIL_LOOKUPS);
+    if (toHydrate.length > capped.length) {
+      log(`warn: advisory: ${toHydrate.length} OSV advisories returned — detail lookups capped at ${MAX_OSV_DETAIL_LOOKUPS}`);
+    }
+    const cache = new Map();
+    const details = await mapWithConcurrency(capped, 6, (id) => fetchOsvVuln(id, cache));
+    const byId = new Map(capped.map((id, i) => [id, details[i]]));
+    for (const { pkg, vulns } of results) {
+      for (const v of vulns) {
+        if (!v || !v.id || osvHasDetails(v)) continue;
+        const full = byId.get(v.id);
+        if (full) entries.push({ pkg, vuln: full });
+      }
+    }
+  }
+  for (const { pkg, vuln: v } of entries) {
+    const ids = [v.id, ...(Array.isArray(v.aliases) ? v.aliases : [])];
+    const sev = osvSeverity(v);
+    const fixed = osvFixedVersion(v, pkg.name) || 'none';
+    emit({
+      anchor: advisoryAnchorId(ids) || String(v.id),
+      ids,
+      name: pkg.name,
+      version: pkg.version,
+      severity: sev.severity,
+      ruleId: String(v.id),
+      summary: v.summary,
+      message: `OSV advisory ${v.id} (${sev.label}) affects ${pkg.name}@${pkg.version}; fixed in ${fixed}. https://osv.dev/vulnerability/${encodeURIComponent(v.id)}`,
+    });
+  }
+}
+
 // ---------- report ----------
 
 function dedupe(findings) {
@@ -382,6 +1001,8 @@ async function runEngines(dir, cfg, skip, findings) {
   if (!skip.has('gitleaks')) await scanGitleaks(dir, cfg, findings);
   if (!skip.has('trivy')) await scanTrivy(dir, cfg, findings);
   if (!skip.has('npm')) await scanNpmAudit(dir, cfg, findings);
+  // runs after npm audit so it can dedupe against the advisories npm reported
+  if (!skip.has('advisory')) await scanAdvisory(dir, cfg, findings);
   if (!skip.has('regex')) scanRegex(dir, cfg, findings);
 }
 
@@ -464,6 +1085,7 @@ engines:
   gitleaks: true
   trivy: false
   npmAudit: true
+  advisory: true
   regex: true
 failOn: critical, high
 excludePaths: node_modules, .git, dist, build, .next, vendor, package-lock.json
@@ -656,13 +1278,11 @@ async function cmdVerify(args) {
 
 // ---------- CLI ----------
 
-const argv = process.argv.slice(2);
-
 const help = `secflow v${VERSION} — zero-cost security scanning for AI-driven repos
 Usage:
-  secflow scan [--path DIR] [--skip gitleaks,trivy,npm,regex] [--fail-on critical,high] [--json] [--baseline]
+  secflow scan [--path DIR] [--skip gitleaks,trivy,npm,advisory,regex] [--fail-on critical,high] [--json] [--baseline]
   secflow report [--path DIR]
-  secflow verify [--path DIR] [--skip gitleaks,trivy,npm,regex]  # re-attack: confirm fixes landed
+  secflow verify [--path DIR] [--skip gitleaks,trivy,npm,advisory,regex]  # re-attack: confirm fixes landed
   secflow baseline [--path DIR] [--clear]                        # snapshot accepted findings
   secflow install-hook [--path DIR]
   secflow init [--path DIR]
@@ -670,36 +1290,55 @@ Usage:
   secflow --version
 `;
 
-if (argv[0] === '--version' || argv[0] === '-v') { console.log(`secflow v${VERSION}`); process.exit(0); }
-if (argv[0] === '--help' || argv[0] === '-h') { console.log(help); process.exit(0); }
+function main() {
+  const argv = process.argv.slice(2);
 
-const cmd = argv[0] || 'help';
-const opts = {};
-const KNOWN_FLAGS = new Set(['path', 'skip', 'fail-on', 'json', 'baseline', 'clear']);
-const rest = argv.slice(1);
-for (let i = 0; i < rest.length; i++) {
-  const a = rest[i];
-  const m = a.match(/^--([A-Za-z0-9_-]+)(?:=(.*))?$/);
-  if (m) {
-    if (!KNOWN_FLAGS.has(m[1])) log(`warn: unrecognized flag --${m[1]} — ignored`);
-    if (m[2] !== undefined) opts[m[1]] = m[2];
-    else if (rest[i + 1] && !rest[i + 1].startsWith('--')) opts[m[1]] = rest[++i];
-    else opts[m[1]] = true;
+  if (argv[0] === '--version' || argv[0] === '-v') { console.log(`secflow v${VERSION}`); process.exit(0); }
+  if (argv[0] === '--help' || argv[0] === '-h') { console.log(help); process.exit(0); }
+
+  const cmd = argv[0] || 'help';
+  const opts = {};
+  const KNOWN_FLAGS = new Set(['path', 'skip', 'fail-on', 'json', 'baseline', 'clear']);
+  const rest = argv.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    const m = a.match(/^--([A-Za-z0-9_-]+)(?:=(.*))?$/);
+    if (m) {
+      if (!KNOWN_FLAGS.has(m[1])) log(`warn: unrecognized flag --${m[1]} — ignored`);
+      if (m[2] !== undefined) opts[m[1]] = m[2];
+      else if (rest[i + 1] && !rest[i + 1].startsWith('--')) opts[m[1]] = rest[++i];
+      else opts[m[1]] = true;
+    }
   }
+
+  function fail(e) { log(`error: ${(e && e.message) || e}`); process.exitCode = 2; }
+
+  try {
+    switch (cmd) {
+        case 'scan': cmdScan(opts).catch(fail); break;
+        case 'report': cmdReport(opts); break;
+        case 'verify': cmdVerify(opts).catch(fail); break;
+        case 'baseline': cmdBaseline(opts); break;
+        case 'init': cmdInit(opts); break;
+        case 'install-hook': cmdInstallHook(opts); break;
+        case 'ci': cmdCi(opts).catch(fail); break;
+        case 'help': console.log(help); break;
+        default: console.log(help); process.exitCode = 1;
+    }
+  } catch (e) { fail(e); }
 }
 
-function fail(e) { log(`error: ${(e && e.message) || e}`); process.exitCode = 2; }
+if (require.main === module) main();
 
-try {
-  switch (cmd) {
-      case 'scan': cmdScan(opts).catch(fail); break;
-      case 'report': cmdReport(opts); break;
-      case 'verify': cmdVerify(opts).catch(fail); break;
-      case 'baseline': cmdBaseline(opts); break;
-      case 'init': cmdInit(opts); break;
-      case 'install-hook': cmdInstallHook(opts); break;
-      case 'ci': cmdCi(opts).catch(fail); break;
-      case 'help': console.log(help); break;
-      default: console.log(help); process.exitCode = 1;
-  }
-} catch (e) { fail(e); }
+// Helpers exported for the test suite (require('../bin/secflow.js')); the CLI
+// itself only runs when this file is executed directly.
+module.exports = {
+  satisfiesRange,
+  compareVersions,
+  parseVersion,
+  normalizeRepoSlug,
+  mapAdvisorySeverity,
+  cvssV3BaseScore,
+  osvSeverity,
+  lockedPackages,
+};

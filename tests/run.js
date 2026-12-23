@@ -616,22 +616,22 @@ const MOCK_ADV_CONFIG = {
         html_url: 'https://github.com/acme/mono/security/advisories/GHSA-aaaa-1111-aaaa',
         withdrawn_at: null, identifiers: [{ type: 'GHSA', value: 'GHSA-aaaa-1111-aaaa' }],
         vulnerabilities: [
-          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0, < 1.2.0', first_patched_version: '1.2.0' },
+          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0, < 1.2.0', patched_versions: '1.2.0' },
         ],
       },
       {
         ghsa_id: 'GHSA-with-drawn-0001', severity: 'critical', summary: 'withdrawn advisory',
         withdrawn_at: '2026-01-01T00:00:00Z', html_url: '',
         vulnerabilities: [
-          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0', first_patched_version: null },
+          { package: { ecosystem: 'npm', name: 'lib-a' }, vulnerable_version_range: '>= 1.0.0', patched_versions: '' },
         ],
       },
       {
         ghsa_id: 'GHSA-other-pkg-0001', severity: 'critical', summary: 'different package', withdrawn_at: null,
         html_url: '',
         vulnerabilities: [
-          { package: { ecosystem: 'npm', name: 'lib-z' }, vulnerable_version_range: '*', first_patched_version: null },
-          { package: { ecosystem: 'pypi', name: 'lib-a' }, vulnerable_version_range: '*', first_patched_version: null },
+          { package: { ecosystem: 'npm', name: 'lib-z' }, vulnerable_version_range: '*', patched_versions: '' },
+          { package: { ecosystem: 'pypi', name: 'lib-a' }, vulnerable_version_range: '*', patched_versions: '' },
         ],
       },
     ],
@@ -641,7 +641,8 @@ const MOCK_ADV_CONFIG = {
         summary: 'scoped critical advisory', withdrawn_at: null,
         html_url: 'https://github.com/acme/scoped/security/advisories/GHSA-cccc-2222-cccc',
         vulnerabilities: [
-          { package: { ecosystem: 'npm', name: '@acme/scoped' }, vulnerable_version_range: '>= 2.0.0, < 2.5.0', first_patched_version: '2.5.0' },
+          // real repo advisories publish every fixed line in one comma-separated string
+          { package: { ecosystem: 'npm', name: '@acme/scoped' }, vulnerable_version_range: '>= 2.0.0, < 2.5.0', patched_versions: '14.2.35, 15.0.7, 16.0.10' },
         ],
       },
     ],
@@ -650,6 +651,7 @@ const MOCK_ADV_CONFIG = {
         ghsa_id: 'GHSA-dddd-3333-dddd', severity: 'medium', summary: 'dev dep hyphen range', withdrawn_at: null,
         html_url: 'https://github.com/acme/dev-lib/security/advisories/GHSA-dddd-3333-dddd',
         vulnerabilities: [
+          // legacy fixture: no patched_versions → first_patched_version fallback
           { package: { ecosystem: 'npm', name: 'dev-lib' }, vulnerable_version_range: '0.5.0 - 0.5.1', first_patched_version: '0.5.2' },
         ],
       },
@@ -860,11 +862,14 @@ test('advisory: reports GitHub repo + OSV + hydrated advisories, dedupes, caches
     assert.ok(scoped, 'scoped package advisory missing (registry fallback + git@ slug)');
     assert.strictEqual(scoped.severity, 'critical');
     assert.strictEqual(scoped.match, '@acme/scoped@2.1.0');
+    assert.ok(scoped.message.includes('fixed in 14.2.35, 15.0.7, 16.0.10'), `multi-version patched_versions must be printed verbatim: ${scoped.message}`);
 
     const dev = adv.find(f => f.rule.startsWith('GHSA-dddd-3333-dddd:'));
     assert.ok(dev, 'devDependency advisory missing (hyphen range)');
     assert.strictEqual(dev.severity, 'warning');
     assert.strictEqual(dev.match, 'dev-lib@0.5.1');
+    // no patched_versions on this fixture → legacy first_patched_version fallback
+    assert.ok(dev.message.includes('fixed in 0.5.2'), `first_patched_version fallback must still print: ${dev.message}`);
 
     const osvNested = adv.find(f => f.rule.startsWith('GHSA-osv9-9999-zzzz:'));
     assert.ok(osvNested, 'OSV transitive advisory missing');
@@ -904,6 +909,55 @@ test('advisory: reports GitHub repo + OSV + hydrated advisories, dedupes, caches
     // high + critical block CI
     assert.strictEqual(r.status, 1);
     assert.deepStrictEqual(out.blocked, ['critical', 'high']);
+
+    // regression: the live repo-advisory API returns `patched_versions` (string),
+    // never `first_patched_version`. Fixture mirrors vercel/next.js (GHSA-7v27).
+    const regProj = path.join(tmp, 'advisory-next-regression');
+    fs.mkdirSync(regProj, { recursive: true });
+    fs.writeFileSync(path.join(regProj, 'secflow.yml'), ADVISORY_YML);
+    writeJson(path.join(regProj, 'package.json'), { name: 'next-reg', version: '1.0.0', dependencies: { next: '^16.4.6' } });
+    writeJson(path.join(regProj, 'package-lock.json'), { lockfileVersion: 3, packages: { '': { name: 'next-reg', version: '1.0.0' }, 'node_modules/next': { version: '16.4.6' } } });
+    writeJson(path.join(regProj, 'node_modules/next/package.json'), { name: 'next', version: '16.4.6', repository: { type: 'git', url: 'git+https://github.com/vercel/next.js.git' } });
+    const regMock = startMock({
+      advisories: {
+        'vercel/next.js': [
+          {
+            ghsa_id: 'GHSA-7v27-pfr2-q832', cve_id: 'CVE-2026-154799', severity: 'high',
+            summary: 'Denial of service in self-hosted Next.js image optimization',
+            html_url: 'https://github.com/vercel/next.js/security/advisories/GHSA-7v27-pfr2-q832',
+            withdrawn_at: null,
+            identifiers: [{ type: 'GHSA', value: 'GHSA-7v27-pfr2-q832' }, { type: 'CVE', value: 'CVE-2026-154799' }],
+            vulnerabilities: [
+              // one advisory carries one entry per release line, each with its own range
+              { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 16.0.0, <= 16.5.1', patched_versions: '16.5.2' },
+              { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 15.5.0, <= 15.5.29', patched_versions: '15.5.31' },
+            ],
+          },
+          {
+            ghsa_id: 'GHSA-unpt-0000-0001', severity: 'high', summary: 'next: advisory with no fix yet',
+            html_url: '', withdrawn_at: null,
+            vulnerabilities: [
+              { package: { ecosystem: 'npm', name: 'next' }, vulnerable_version_range: '>= 16.0.0, <= 16.5.1', patched_versions: '' },
+            ],
+          },
+        ],
+      },
+      osv: {},
+    });
+    try {
+      const r2 = run(['scan', '--path', regProj, '--json'], { env: regMock.env });
+      const reg = JSON.parse(r2.stdout).findings.filter(f => f.engine === 'advisory');
+      assert.strictEqual(reg.length, 2, `expected 2 next advisories, got ${JSON.stringify(reg)}`);
+      const p1 = reg.find(f => f.rule.startsWith('GHSA-7v27-pfr2-q832:'));
+      assert.ok(p1, 'GHSA-7v27-pfr2-q832 missing');
+      assert.strictEqual(p1.match, 'next@16.4.6');
+      assert.ok(p1.message.includes('fixed in 16.5.2'), `GHSA-7v27-pfr2-q832 must print the patched_versions value: ${p1.message}`);
+      assert.ok(!p1.message.includes('fixed in none'), `patched advisory must never say "fixed in none": ${p1.message}`);
+      assert.ok(!p1.message.includes('15.5.31'), `must print the patched version of the matched range only: ${p1.message}`);
+      const unpatched = reg.find(f => f.rule.startsWith('GHSA-unpt-0000-0001:'));
+      assert.ok(unpatched, 'unpatched advisory missing');
+      assert.ok(unpatched.message.includes('fixed in none'), `empty patched_versions must print "fixed in none": ${unpatched.message}`);
+    } finally { regMock.stop(); }
   } finally { mock.stop(); }
 });
 

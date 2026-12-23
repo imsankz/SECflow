@@ -866,7 +866,7 @@ async function scanAdvisory(dir, cfg, findings) {
         severity: mapAdvisorySeverity(adv.severity),
         ruleId: ghsa,
         summary: adv.summary,
-        message: `GitHub advisory ${ghsa} (${String(adv.severity || 'unknown').toLowerCase()}) affects ${name}@${version} (${hit.vulnerable_version_range}); fixed in ${hit.first_patched_version || 'none'}. ${adv.html_url || ''}`.trim(),
+        message: `GitHub advisory ${ghsa} (${String(adv.severity || 'unknown').toLowerCase()}) affects ${name}@${version} (${hit.vulnerable_version_range}); fixed in ${hit.patched_versions || hit.first_patched_version || 'none'}. ${adv.html_url || ''}`.trim(),
       });
     }
   }

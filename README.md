@@ -18,9 +18,21 @@ npm package: [`secflow`](https://www.npmjs.com/package/secflow) · single-file C
 |---|---|---|
 | [gitleaks](https://github.com/gitleaks/gitleaks) | committed secrets (800+ rule types) | recommended |
 | [trivy](https://github.com/aquasecurity/trivy) | dependency & container CVEs, extra secrets | optional |
-| `npm audit` | npm dependency vulnerabilities | auto (skipped without `package.json`) |
-| advisory engine | fresh advisories `npm audit` misses: GitHub repo security advisories (direct + transitive non-dev deps) + OSV (all locked packages) | auto (skipped without `package.json`; network, `GITHUB_TOKEN` recommended) |
+| `npm audit` | npm dependency vulnerabilities (needs `package-lock.json` / `npm-shrinkwrap.json`) | auto (skipped with a warning on pnpm/yarn-only repos) |
+| advisory engine | fresh advisories `npm audit` misses: GitHub repo security advisories (direct + transitive non-dev deps) + OSV (all locked packages); reads `package-lock.json` or `pnpm-lock.yaml` | auto (skipped without `package.json`; network, `GITHUB_TOKEN` recommended) |
 | custom regex | Stripe, GitHub, OpenAI, AWS, Google, Slack, JWT, private keys, Supabase + your own rules | built in |
+
+### Supply-chain support matrix
+
+| Package manager | Lockfile | `npm audit` | Advisory engine (GitHub repo advisories + OSV) |
+|---|---|---|---|
+| **npm** | `package-lock.json` (also `npm-shrinkwrap.json` for npm audit) | ✅ runs | ✅ `package-lock.json` direct + transitive non-dev deps |
+| **pnpm** | `pnpm-lock.yaml` (v9 + legacy v6) | ⚠️ skipped with warning (`no npm lockfile`); advisory engine still runs | ✅ direct deps resolved from the root importer `.` (or `node_modules`) + all locked packages in `packages:` / `snapshots:` (dev included; 300-repo cap applies) |
+| **yarn** | `yarn.lock` | ⚠️ skipped with the same warning | ❌ unsupported (no `yarn.lock` parser yet) |
+
+- On a pnpm-only repo `secflow` logs `warn: npm audit skipped — no npm lockfile (pnpm/yarn repo); advisory engine still runs` instead of silently reporting 0 findings (an `npm audit` `ENOLOCK` response is treated the same way).
+- If both `package-lock.json` and `pnpm-lock.yaml` exist, the advisory engine uses `package-lock.json` only (no merge).
+- `pnpm-lock.yaml`: peer suffixes `(...)`/`_peer@…` are stripped, scoped keys (`'@scope/name@1.2.3(...)'`, legacy `/@scope/name/1.2.3`) are parsed, `link:`/`file:`/`workspace:` specs are skipped, and non-semver keys are ignored. pnpm does not reliably flag dev-only locked packages, so all locked packages count as advisory targets.
 
 **Output:** unified `.secflow/report.md` + `.secflow/report.json` — severity-tagged, `file:line` locations, redacted matches, **AI-ready fix briefs** you paste straight into Claude Code, Codex, Cursor, or Hermes.
 
@@ -82,7 +94,7 @@ brew install gitleaks                          # macOS / Linux
 brew install aquasecurity/trivy/trivy         # optional: dep/container CVEs
 ```
 
-> Without gitleaks, SECflow still runs `npm audit` + its regex engine and warns that gitleaks was skipped — so a plain `npx secflow scan` never hard-fails on a fresh machine.
+> Without gitleaks, SECflow still runs `npm audit` (when an npm lockfile exists), its advisory engine (`package-lock.json` or `pnpm-lock.yaml`), and its regex engine, warning that gitleaks was skipped — so a plain `npx secflow scan` never hard-fails on a fresh machine.
 
 Verify:
 
@@ -166,8 +178,8 @@ Run `secflow init`, or drop this in your repo root:
 engines:
   gitleaks: true       # requires gitleaks binary; silently skipped if missing
   trivy: false         # enable once trivy is installed
-  npmAudit: true       # skipped automatically when there's no package.json
-  advisory: true       # GitHub repo advisories (direct + transitive non-dev) + OSV; needs network (SECFLOW_NO_NETWORK=1 disables)
+  npmAudit: true       # needs package-lock.json / npm-shrinkwrap.json; skipped with warning on pnpm/yarn-only repos
+  advisory: true       # GitHub repo advisories (direct + transitive non-dev) + OSV; reads package-lock.json or pnpm-lock.yaml; needs network (SECFLOW_NO_NETWORK=1 disables)
   regex: true
 failOn: critical, high            # severities that make CI exit 1
 excludePaths: node_modules, .git, dist, build, .next, vendor, package-lock.json
@@ -190,7 +202,7 @@ Read [`llms.txt`](llms.txt) (short) or [`llms-full.txt`](llms-full.txt) for the 
 
 - **Single-file CLI, zero npm deps** — everything lives in [`bin/secflow.js`](bin/secflow.js), Node 18+ stdlib only.
 - **Test fixtures use deliberately-invalid `REPLACEME` tokens** so GitHub push protection passes. Never commit real-looking fake secrets.
-- After changes: `npm test` must pass **60/60** (59 + the gitleaks engine test auto-skipped when the binary isn't installed), and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
+- After changes: `npm test` must pass **66/66** (65 + the gitleaks engine test auto-skipped when the binary isn't installed), and self-scan must be clean: `node bin/secflow.js scan --skip trivy`.
 - The report format is the contract for the AI fix layer — don't change fields without updating consumers.
 - `secflow verify` re-runs the scan pipeline and compares against the previous report — use it to confirm fixes landed and catch regressions.
 - `secflow baseline` snapshots accepted findings into `.secflow/baseline.json`; `secflow scan --baseline` subtracts them from results.

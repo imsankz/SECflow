@@ -151,12 +151,26 @@ const npmAuditAdvisoryIds = new Set();
 async function scanNpmAudit(dir, cfg, findings) {
   if (!cfg.engines.npmAudit) return;
   if (!fs.existsSync(path.join(dir, 'package.json'))) return;
-  log('scan: npm audit (dependencies)');
   npmAuditAdvisoryIds.clear();
+  const hasNpmLock = fs.existsSync(path.join(dir, 'package-lock.json'))
+    || fs.existsSync(path.join(dir, 'npm-shrinkwrap.json'));
+  if (!hasNpmLock) {
+    log('warn: npm audit skipped — no npm lockfile (pnpm/yarn repo); advisory engine still runs');
+    return;
+  }
+  log('scan: npm audit (dependencies)');
   const r = run('npm', ['audit', '--json'], { cwd: dir });
   if (r.status === 0) return; // no vulns
   let data;
   try { data = JSON.parse(r.stdout); } catch { log('warn: npm audit output unparseable'); return; }
+  if (!data || typeof data !== 'object') { log('warn: npm audit output unparseable'); return; }
+  // npm audit exits 1 with ENOLOCK JSON (no `vulnerabilities` key) when the repo
+  // is pnpm/yarn-only: treat it as the same explicit skip, never as "no vulns".
+  const enolock = data.code === 'ENOLOCK' || (data.error && data.error.code === 'ENOLOCK');
+  if (!data.vulnerabilities && enolock) {
+    log('warn: npm audit skipped — no npm lockfile (pnpm/yarn repo); advisory engine still runs');
+    return;
+  }
   const vulns = data.vulnerabilities || {};
   for (const v of Object.values(vulns)) {
     for (const x of (Array.isArray(v && v.via) ? v.via : [])) {
@@ -618,10 +632,253 @@ function normalizeRepoSlug(repo) {
   return null;
 }
 
-// Installed version: package-lock v3 `packages["node_modules/<name>"].version`
+// ---- pnpm lockfile (pnpm-lock.yaml) ----
+//
+// Two shapes are supported:
+//   v9+ (pnpm 9/10): `importers:` root `.` maps dependencies/devDependencies/
+//     optionalDependencies to `version: 1.2.3(peer@...)(...)`, and
+//     `packages:` / `snapshots:` keys are `name@version(peer@...)` (scoped
+//     names quoted: `'@scope/name@1.2.3(peer@1.0.0)'`).
+//   v6 / legacy: root `dependencies:` etc. at top level and `packages:` keys
+//     are path-like `/name@1.2.3` or `/@scope/name/1.2.3`.
+// Peer suffixes (`(...)` and legacy `_peer@...`) are stripped from versions.
+// Local-only specs (`link:`, `file:`, `workspace:`) are skipped. pnpm does not
+// reliably flag dev-only packages, so the advisory engine includes all locked
+// packages (dev included); the 300-unique-repo cap still applies.
+
+function stripYamlQuotes(value) {
+  const s = String(value === undefined || value === null ? '' : value).trim();
+  if (s.length >= 2 && ((s[0] === "'" && s[s.length - 1] === "'") || (s[0] === '"' && s[s.length - 1] === '"'))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+// Single YAML mapping line → { indent, key, rest }; null for comments/non-entries.
+function parseYamlEntry(line) {
+  const indent = (/^ */.exec(line) || [''])[0].length;
+  const body = line.slice(indent);
+  if (!body || body.startsWith('#')) return null;
+  if (body[0] === "'" || body[0] === '"') {
+    const quote = body[0];
+    const end = body.indexOf(quote, 1);
+    if (end < 0) return null;
+    const after = body.slice(end + 1);
+    const colon = after.indexOf(':');
+    if (colon < 0 || after.slice(0, colon).trim() !== '') return null;
+    return { indent, key: body.slice(1, end), rest: after.slice(colon + 1).trim() };
+  }
+  const colon = body.indexOf(':');
+  if (colon < 0) return null;
+  return { indent, key: body.slice(0, colon).trim(), rest: body.slice(colon + 1).trim() };
+}
+
+function isSemverLike(v) {
+  return typeof v === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(v);
+}
+
+// Pull one field out of a YAML inline map: `{specifier: ^1.0.0, version: 1.2.3(peer)}`.
+function yamlInlineField(mapText, field) {
+  const re = new RegExp(`(?:^|[,{]\\s*)${field}:\\s*(?:"([^"]*)"|'([^']*)'|([^,}]+))`);
+  const m = re.exec(mapText);
+  if (!m) return null;
+  const raw = m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3];
+  return raw === undefined ? null : String(raw).trim();
+}
+
+// pnpm package key → { name, version } or null (skips non-semver / linked keys).
+// Handles `name@1.2.3(...)`, `'@scope/name@1.2.3(...)'`, legacy
+// `/name@1.2.3`, `/name/1.2.3`, `/@scope/name/1.2.3` and `_peer@...` suffixes.
+function parsePnpmPackageKey(rawKey) {
+  let key = stripYamlQuotes(rawKey);
+  if (!key) return null;
+  if (key.startsWith('/')) key = key.slice(1);
+  const paren = key.indexOf('(');
+  if (paren >= 0) key = key.slice(0, paren);
+  let m;
+  if ((m = /^(@[^/]+\/[^@]+)@(\d+\.\d+\.\d+.*)$/.exec(key))
+    || (m = /^([^@/]+)@(\d+\.\d+\.\d+.*)$/.exec(key))
+    || (m = /^(@[^/]+\/[^/]+)\/(\d+\.\d+\.\d+.*)$/.exec(key))
+    || (m = /^([^/]+)\/(\d+\.\d+\.\d+.*)$/.exec(key))) {
+    const name = m[1];
+    let version = m[2];
+    const underscore = version.indexOf('_');
+    if (underscore >= 0) version = version.slice(0, underscore); // legacy peer suffix
+    if (name && isSemverLike(version)) return { name, version };
+  }
+  return null;
+}
+
+// Importer / root dependency version scalar → base semver, or null for
+// `link:`/`file:`/`workspace:` / non-semver values.
+function normalizePnpmSpecVersion(raw) {
+  let s = stripYamlQuotes(raw);
+  if (!s) return null;
+  if (/^(link|file|workspace):/i.test(s)) return null;
+  const paren = s.indexOf('(');
+  if (paren >= 0) s = s.slice(0, paren); // peer suffix
+  const underscore = s.indexOf('_');
+  if (underscore >= 0) s = s.slice(0, underscore); // legacy peer suffix
+  return isSemverLike(s) ? s : null;
+}
+
+// Returns null when the repo has no pnpm-lock.yaml; otherwise:
+//   packages:  Map<name, Set<version>>  (all locked packages, transitive + dev)
+//   importers: Map<name, version>      (root importer '.' direct deps)
+function readPnpmLock(dir) {
+  const file = path.join(dir, 'pnpm-lock.yaml');
+  if (!fs.existsSync(file)) return null;
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  const packages = new Map();
+  const importers = new Map();
+  const addPackage = (name, version) => {
+    if (!name || !version) return;
+    let set = packages.get(name);
+    if (!set) { set = new Set(); packages.set(name, set); }
+    set.add(version);
+  };
+  const addImporter = (name, version) => {
+    if (!name || !version) return;
+    if (!importers.has(name)) importers.set(name, version);
+  };
+
+  const DEP_SECTIONS = new Set(['dependencies', 'devDependencies', 'optionalDependencies']);
+  const TOP_SECTIONS = new Set(['importers', 'packages', 'snapshots', ...DEP_SECTIONS]);
+  let top = null;
+  let importerIndent = null;
+  let rootImporter = false;
+  let inRootDeps = false;
+  let depSectionIndent = null;
+  let entryIndent = null;
+  let pkgIndent = null;
+  let pending = null;
+
+  const commitPending = () => {
+    if (!pending) return;
+    const p = pending;
+    pending = null;
+    if (!p.name) return;
+    const spec = stripYamlQuotes(p.specifier);
+    if (spec && /^(link|file|workspace):/i.test(spec)) return;
+    const v = normalizePnpmSpecVersion(p.version);
+    if (v) addImporter(p.name, v);
+  };
+
+  const handleImporterEntry = (indent, name, rest) => {
+    if (!rest || rest === '{}') {
+      pending = { name, specifier: null, version: null, indent };
+      return;
+    }
+    let versionRaw;
+    let specifier = null;
+    if (rest.startsWith('{')) {
+      versionRaw = yamlInlineField(rest, 'version');
+      specifier = yamlInlineField(rest, 'specifier');
+    } else {
+      versionRaw = rest;
+    }
+    if (specifier && /^(link|file|workspace):/i.test(specifier)) return;
+    const v = normalizePnpmSpecVersion(versionRaw);
+    if (v) addImporter(name, v);
+  };
+
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const parsed = parseYamlEntry(line);
+    if (!parsed) continue;
+    const { indent, key, rest } = parsed;
+    const plainKey = stripYamlQuotes(key);
+
+    if (indent === 0) {
+      commitPending();
+      importerIndent = null;
+      rootImporter = false;
+      inRootDeps = false;
+      depSectionIndent = null;
+      entryIndent = null;
+      pkgIndent = null;
+      top = TOP_SECTIONS.has(plainKey) ? plainKey : null;
+      if (top && DEP_SECTIONS.has(top)) {
+        // v6 / legacy lockfiles keep root direct deps at top level.
+        rootImporter = true;
+        inRootDeps = true;
+        depSectionIndent = 0;
+      }
+      continue;
+    }
+
+    if (top === 'importers') {
+      if (importerIndent === null) importerIndent = indent;
+      if (indent === importerIndent) {
+        commitPending();
+        rootImporter = plainKey === '.';
+        inRootDeps = false;
+        depSectionIndent = null;
+        entryIndent = null;
+        continue;
+      }
+      if (!rootImporter) continue;
+      if (!inRootDeps) {
+        if (DEP_SECTIONS.has(plainKey) && indent > importerIndent) {
+          inRootDeps = true;
+          depSectionIndent = indent;
+          entryIndent = null;
+        }
+        continue;
+      }
+      if (indent <= depSectionIndent) {
+        commitPending();
+        if (DEP_SECTIONS.has(plainKey) && indent === depSectionIndent) {
+          entryIndent = null;
+        } else {
+          inRootDeps = false;
+          depSectionIndent = null;
+          entryIndent = null;
+        }
+        continue;
+      }
+      if (entryIndent === null) entryIndent = indent;
+      if (indent === entryIndent) {
+        commitPending();
+        handleImporterEntry(indent, plainKey, rest);
+      } else if (indent > entryIndent && pending) {
+        if (plainKey === 'version') pending.version = rest;
+        else if (plainKey === 'specifier') pending.specifier = rest;
+      }
+      continue;
+    }
+
+    if (top === 'dependencies' || top === 'devDependencies' || top === 'optionalDependencies') {
+      if (entryIndent === null) entryIndent = indent;
+      if (indent === entryIndent) {
+        commitPending();
+        handleImporterEntry(indent, plainKey, rest);
+      } else if (indent > entryIndent && pending) {
+        if (plainKey === 'version') pending.version = rest;
+        else if (plainKey === 'specifier') pending.specifier = rest;
+      }
+      continue;
+    }
+
+    if (top === 'packages' || top === 'snapshots') {
+      if (pkgIndent === null) pkgIndent = indent;
+      if (indent === pkgIndent) {
+        const pkg = parsePnpmPackageKey(plainKey);
+        if (pkg) addPackage(pkg.name, pkg.version);
+      }
+      continue;
+    }
+  }
+  commitPending();
+  return { packages, importers };
+}
+
+// Recommended shape (package-lock v3): `packages["node_modules/<name>"].version`
 // (prefer the top-level hoisted entry, walk nested `node_modules/...` keys
-// too), falling back to node_modules/<name>/package.json.
-function resolveInstalledVersion(dir, name, lockPackages) {
+// too), then node_modules/<name>/package.json, then pnpm-lock root importer.
+function resolveInstalledVersion(dir, name, lockPackages, pnpmLock) {
   const suffix = `node_modules/${name}`;
   if (lockPackages) {
     let nested = null;
@@ -636,6 +893,8 @@ function resolveInstalledVersion(dir, name, lockPackages) {
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', ...name.split('/'), 'package.json'), 'utf8'));
     if (pkg && pkg.version) return pkg.version;
   } catch { /* not installed */ }
+  const pnpm = pnpmLock !== undefined ? pnpmLock : readPnpmLock(dir);
+  if (pnpm && pnpm.importers && pnpm.importers.has(name)) return pnpm.importers.get(name);
   return null;
 }
 
@@ -735,6 +994,17 @@ function lockedPackages(lockPackages) {
   return [...out.values()];
 }
 
+// pnpm lock: every locked package (packages + snapshots, dev included) for the
+// OSV batch; readPnpmLock already deduped name@version via Map<name, Set>.
+function lockedPnpmPackages(pnpmLock) {
+  const out = [];
+  if (!pnpmLock || !pnpmLock.packages) return out;
+  for (const [name, versions] of pnpmLock.packages) {
+    for (const version of versions) out.push({ name, version });
+  }
+  return out;
+}
+
 async function queryOsvBatch(pkgs) {
   const base = process.env.SECFLOW_OSV_API || 'https://api.osv.dev';
   const out = [];
@@ -818,7 +1088,13 @@ function advisoryAnchorId(ids) {
 // intentionally skipped: they are not shipped and rarely relevant. `seen`
 // keys on `name@version` so a direct dep is never repeated as transitive while
 // a nested copy at a different version stays covered.
-function advisoryTargets(dir, pkgJson, lockPackages) {
+//
+// When there is no package-lock.json, a `pnpm-lock.yaml` is used instead:
+// direct versions resolve from `node_modules` then the root importer `.`;
+// transitive targets are every package in `packages:` / `snapshots:` (pnpm
+// does not reliably flag dev-only packages, so all are included). If both
+// lockfiles exist, package-lock wins (no merge).
+function advisoryTargets(dir, pkgJson, lockPackages, pnpmLock) {
   const targets = [];
   const seen = new Set();
   const add = (name, version, direct) => {
@@ -828,6 +1104,7 @@ function advisoryTargets(dir, pkgJson, lockPackages) {
     seen.add(key);
     targets.push({ name, version, direct });
   };
+  const pnpm = !lockPackages ? (pnpmLock !== undefined ? pnpmLock : readPnpmLock(dir)) : null;
   const directNames = new Set();
   for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
     const deps = pkgJson[section];
@@ -836,8 +1113,14 @@ function advisoryTargets(dir, pkgJson, lockPackages) {
       if (directNames.has(name)) continue;
       if (typeof spec === 'string' && /^(file|link|workspace):/i.test(spec)) continue; // local-only spec
       directNames.add(name);
-      add(name, resolveInstalledVersion(dir, name, lockPackages), true);
+      add(name, resolveInstalledVersion(dir, name, lockPackages, pnpm), true);
     }
+  }
+  if (pnpm) {
+    for (const [name, versions] of pnpm.packages) {
+      for (const version of versions) add(name, version, false);
+    }
+    return targets;
   }
   for (const [key, entry] of Object.entries(lockPackages || {})) {
     if (!key || !entry || typeof entry !== 'object') continue;
@@ -984,6 +1267,8 @@ async function scanAdvisory(dir, cfg, findings) {
   let lock = null;
   try { lock = JSON.parse(fs.readFileSync(path.join(dir, 'package-lock.json'), 'utf8')); } catch { /* no lockfile */ }
   const lockPackages = lock && lock.packages && typeof lock.packages === 'object' ? lock.packages : null;
+  // package-lock wins when both lockfiles exist (no merge); otherwise pnpm.
+  const pnpmLock = lockPackages ? null : readPnpmLock(dir);
 
   log('scan: advisory (GitHub repo advisories + OSV)');
 
@@ -1012,7 +1297,7 @@ async function scanAdvisory(dir, cfg, findings) {
   // transitive non-dev deps) ----
   const repoCache = new Map();
   const registryCache = new Map();
-  const targets = advisoryTargets(dir, pkgJson, lockPackages);
+  const targets = advisoryTargets(dir, pkgJson, lockPackages, pnpmLock);
   const slugSeen = new Set();
   const repoSlugs = [];
   const recordSlug = (slug, force) => {
@@ -1090,7 +1375,7 @@ async function scanAdvisory(dir, cfg, findings) {
   }
 
   // ---- Source B: OSV batch for all locked packages (transitive + dev) ----
-  const pkgs = lockedPackages(lockPackages);
+  const pkgs = lockPackages ? lockedPackages(lockPackages) : lockedPnpmPackages(pnpmLock);
   if (!pkgs.length) return;
   const results = await queryOsvBatch(pkgs);
   const entries = [];
@@ -1559,6 +1844,8 @@ module.exports = {
   cvssV3BaseScore,
   osvSeverity,
   lockedPackages,
+  lockedPnpmPackages,
+  readPnpmLock,
   advisoryTargets,
   isPatchedVersion,
   normalizeRepoRange,
